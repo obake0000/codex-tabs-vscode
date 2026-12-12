@@ -54,6 +54,26 @@ def update_host(original):
     return (source[:match.start()] + hook + source[match.start():]).encode()
 
 
+def independent_tabs(host):
+    """新規だけ別の文書にする。会話画面には元のルートを渡す。"""
+    source = host.decode()
+    create = r'async createNewPanel\(\)\{let \w+=\w+\("/extension/panel/new"\)'
+    resolve = r'async resolveCustomEditor\((\w+),\w+,\w+\)\{let \w+=\w+\((\1\.uri)\)'
+    panel, = re.finditer(create, source)
+    editor, = re.finditer(resolve, source)
+    # VS Code は同じ URI のエディターを再利用する。履歴用 URI は変更しない。
+    key = '.with({query:"codexTabs="+require("crypto").randomUUID()})'
+    uri = editor.group(2)
+    clean = (f'{uri}.path==="/extension/panel/new"&&{uri}.query.startsWith("codexTabs=")'
+             f'?{uri}.with({{query:""}}):{uri}')
+    for start, end, value in sorted([
+        (panel.end(), panel.end(), key),
+        (editor.start(2), editor.end(2), clean),
+    ], reverse=True):
+        source = source[:start] + value + source[end:]
+    return source.encode()
+
+
 def replace_file(path, data):
     temp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
     try:
@@ -83,13 +103,17 @@ def main():
             (backup / path.name).write_bytes(path.read_bytes())
 
     originals = {path: (backup / path.name).read_bytes() for path in (host, manifest)}
+    previous_host = update_host(originals[host])
     patched = {
         module: Path(__file__).with_name(module.name).read_bytes(),
-        host: update_host(originals[host]),
+        host: independent_tabs(previous_host),
         manifest: update_manifest(originals[manifest]),
     }
     for path in (host, manifest):
-        if path.read_bytes() not in (originals[path], patched[path]):
+        known = (originals[path], patched[path])
+        if path == host:
+            known += (previous_host,)
+        if path.read_bytes() not in known:
             raise RuntimeError(f"別の変更を検出しました {path}")
     for path in (host, module):
         subprocess.run(["node", "--check"], input=patched[path], check=True)
