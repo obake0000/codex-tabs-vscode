@@ -46,7 +46,7 @@ def update_host(original):
     match, = re.finditer(anchor, source)
     subscriptions, api = match.groups()
     provider, = re.findall(r'registerCustomEditorProvider\(\w+\.customEditorViewType,(\w+),', source)
-    uri, = re.findall(r'function (\w+)\(e\)\{return \w+\(`/local/\$\{e\}`\)\}', source)
+    (uri, _), = re.findall(r'function (\w+)\((\w+)\)\{return \w+\(`/local/\$\{\2\}`\)\}', source)
     if "this.codexMcpConnection=" not in source or "registerInternalNotificationHandler(" not in source:
         raise ValueError("Codex の履歴取得処理が変わったため適用を中止しました")
     hook = (f'require("./chat-list.js")({api},{subscriptions},'
