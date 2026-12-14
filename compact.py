@@ -1,0 +1,131 @@
+"""26.1209.32027 用の表示差分。承認、送信、読み出しの処理は公式版を使う。"""
+from hashlib import sha256
+from pathlib import Path
+import argparse
+import os
+import json
+import subprocess
+from install import replace_file
+
+FILES = {
+    "index.html": "BC525C37762FE41F7B995F5F762359B1E5F648ABF2D0869B9FA73592B32142BB",
+    "assets/async/307804.d142693aa4.js": "41592A381BE7BF4EAC8FA000B4FEC31F6EA50363AE11787414449CDEC2A8F247",
+    "assets/async/420138.cd81963769.js": "318DC9F6593593D130C382FBCE48555F0F10B78AFB947A689CDD6F91F7428E3C",
+    "assets/async/199201.1ab03b878d.js": "C85BC8774E19FBA7A34CADBE12CF1ACFB57981B8DB6C97E1CE11BC195C7BC760",
+}
+
+
+def once(source, old, new):
+    if source.count(old) != 1:
+        raise ValueError(f"表示部品の構成が変わりました {old[:60]}")
+    return source.replace(old, new)
+
+
+def permissions(source, second):
+    # Bind the badge to the same resolved selection as the native warning icon.
+    # Never infer permissions from config.toml or localized DOM text.
+    mode = "J" if second else "Q"
+    override = "F" if second else "O"
+    native = '"data-composer-navigation-target":"permissions"'
+    state = f'null=={override}&&!T&&{mode}?.kind==="agent-mode"?{mode}.agentMode:void 0'
+    trigger = '"aria-label":ef,' + native
+    source = once(source, trigger, trigger + ',"data-mae-mode":' + state)
+    if second:
+        source = once(source, native + ',color:', native + ',"data-mae-mode":!e0&&null==eQ?eZ:void 0,color:')
+    labels = {
+        "title": ("How should Codex actions be approved?", "実行前の確認"),
+        "trigger.tooltip": ("Change permissions", "実行権限を変更"),
+        "default.shortLabel": ("Ask for approval", "通常"),
+        "default.approvalOptionLabel": ("Ask for approval", "通常（確認あり）"),
+        "default.description": ("Always ask to edit external files and use the internet", "作業フォルダー外の編集やネット利用の前に確認"),
+        "guardianApproval.optionLabel": ("Approve for me", "自動審査"),
+        "guardianApproval.triggerLabel": ("Approve for me", "自動審査"),
+        "guardianApproval.description": ("Only ask for actions detected as potentially unsafe", "危険な可能性があると判定された操作だけ確認"),
+        "fullAccess.shortLabel": ("Full access", "デンジャラス"),
+        "fullAccess.description": ("Unrestricted access to the internet and any file on your computer", "確認なしで全ファイルの編集、コマンド実行、ネット利用を許可"),
+    }
+    for key, (old, new) in labels.items():
+        prefix = f'id:"composer.permissionsDropdown.{key}",defaultMessage:'
+        source = source.replace(prefix + json.dumps(old), prefix + json.dumps(new, ensure_ascii=False))
+    # Preserve the native warning, confirmation, disabled state, and menu callbacks.
+    option = ('(0,i.jsx)(f.A,{id:"composer.permissionsDropdown.fullAccess.optionLabel",'
+              'defaultMessage:"Full access",description:"Dropdown option for the full access permissions mode"})')
+    return once(source, option, '"デンジャラス（フルアクセス）"')
+
+
+def activity(source):
+    # Only commands that the native renderer allows the user to see are labelled.
+    # Expand current foreground commands. Never fetch old, collapsed logs on load.
+    source = once(source, '[el,eo]=(0,u.useState)("details"===Q)',
+                  '[el,eo]=(0,u.useState)("details"===Q||(!z&&ee&&q&&null==V))')
+    source = once(source, 'className:"min-w-0 truncate",children:ea?ew:',
+                  'className:"min-w-0 truncate mae-exec","data-shell":z?void 0:maeShell(O.cmd),'
+                  '"data-state":et?"stopped":ee?"running":X===0?"ok":X!=null?"error":"idle",children:ea?ew:')
+    source = once(source, '"content-oxuumP","text-text/60', '"content-oxuumP mae-thought","text-text/60')
+    return source + '\n' + Path(__file__).with_name("shell.js").read_text(encoding="utf8")
+
+
+def render(relative, original, legacy=False):
+    source = original.decode()
+    if relative == "index.html":
+        css = Path(__file__).with_name("compact.css").read_text(encoding="utf8")
+        source = once(source, "</head>", '<style id="mae-compact">\n' + css + '\n</style></head>')
+    else:
+        name = Path(relative).name
+        source = activity(source) if name.startswith("199201.") else permissions(source, name.startswith("420138."))
+        subprocess.run(["node", "--input-type=module", "--check"], input=source.encode(), check=True)
+    if not legacy:
+        if relative == "index.html":
+            # Load the two small composer modules while the application shell starts.
+            links = "".join(f'<link rel="modulepreload" href="./{f}">' for f in FILES if f.startswith(("assets/async/307804.", "assets/async/420138.")))
+            source = once(source, "</head>", links + "</head>")
+        elif not name.startswith("199201."):
+            source += "\n;" + Path(__file__).with_name("feedback.js").read_text(encoding="utf8")
+    return source.encode()
+
+
+def prepare(root, backup, restore=False):
+    targets = {}
+    for relative, digest in FILES.items():
+        path = root / "webview" / relative
+        copy = backup / "webview" / relative
+        live = path.read_bytes()
+        original = copy.read_bytes() if copy.exists() else live
+        if sha256(original).hexdigest().upper() != digest:
+            raise RuntimeError(f"未検証の版または別の変更があります {path}")
+        changed = render(relative, original)
+        if live not in (original, changed) and live != render(relative, original, legacy=True):
+            raise RuntimeError(f"別の変更を検出しました {path}")
+        if not copy.exists():
+            copy.parent.mkdir(parents=True, exist_ok=True)
+            copy.write_bytes(original)
+        targets[path] = original if restore else changed
+    return targets
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--restore", action="store_true", help="表示だけを元に戻す")
+    base = Path.home() / ".vscode/extensions"
+    records = json.loads((base / "extensions.json").read_bytes())
+    record, = (r for r in records if r["identifier"]["id"] == "openai.chatgpt")
+    if record["relativeLocation"] != "openai.chatgpt-26.1209.32027-win32-x64":
+        raise RuntimeError("未検証の拡張バージョンです")
+    root = base / record["relativeLocation"]
+    backup = Path(os.environ["LOCALAPPDATA"]) / "CodexTabs" / "compact-ui" / root.name
+    restore = parser.parse_args().restore
+    before = {root/"webview"/name:(root/"webview"/name).read_bytes() for name in FILES}
+    targets = prepare(root, backup, restore)
+    written = []
+    try:
+        for path, data in targets.items():
+            if path.read_bytes()!=before[path]:
+                raise RuntimeError(f"検証後の変更を検出しました {path}")
+            if data!=before[path]:
+                replace_file(path, data)
+                written.append(path)
+    except Exception:
+        for path in reversed(written):
+            replace_file(path, before[path])
+        raise
+    print("UI復元済み" if restore else "UI適用済み", root, len(written))

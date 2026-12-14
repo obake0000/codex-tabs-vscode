@@ -9,6 +9,11 @@ const changes = new Set([
     "thread/unarchived", "turn/started", "turn/completed", "account/updated"
 ]);
 
+// Reuse formatters across rows and refreshes.
+const clock = new Intl.DateTimeFormat("ja-JP", { hour: "2-digit", minute: "2-digit" });
+const calendar = new Intl.DateTimeFormat("ja-JP", { month: "numeric", day: "numeric" });
+const stamp = new Intl.DateTimeFormat("ja-JP", {dateStyle:"short", timeStyle:"medium"});
+
 function chatItem(vscode, thread) {
     const label = (thread.name?.trim() || thread.preview?.trim() || "新しいチャット")
         .replace(/\s+/g, " ").slice(0, 160);
@@ -17,9 +22,9 @@ function chatItem(vscode, thread) {
     const today = time.toDateString() === new Date().toDateString();
     item.id = thread.id;
     item.description = today
-        ? time.toLocaleTimeString("ja-JP", { hour: "2-digit", minute: "2-digit" })
-        : time.toLocaleDateString("ja-JP", { month: "numeric", day: "numeric" });
-    item.tooltip = [label, thread.cwd, time.toLocaleString("ja-JP")].filter(Boolean).join("\n");
+        ? clock.format(time)
+        : calendar.format(time);
+    item.tooltip = [label, thread.cwd, stamp.format(time)].filter(Boolean).join("\n");
     item.iconPath = new vscode.ThemeIcon(thread.status?.type === "active" ? "sync~spin" : "comment");
     item.command = { command: openCommand, title: "タブで開く", arguments: [thread.id] };
     return item;
@@ -31,6 +36,7 @@ module.exports = function registerChatList(vscode, subscriptions, server, conver
     let pages = 1;
     let revision = 0;
     let timer;
+    let signature;
     const view = vscode.window.createTreeView("chatgpt.history", {
         treeDataProvider: {
             onDidChangeTreeData: changed.event,
@@ -59,6 +65,10 @@ module.exports = function registerChatList(vscode, subscriptions, server, conver
                 cursor = result.nextCursor;
                 if (!cursor) break;
             }
+            const next = JSON.stringify([!!cursor, ...Array.from(rows.values(), x =>
+                [x.id, x.label, x.description, x.tooltip, x.iconPath.id])]);
+            if (signature === next && items.length && !view.message) return;
+            signature = next;
             items = [...rows.values()];
             if (cursor) {
                 const more = new vscode.TreeItem("以前のチャットを表示");
@@ -97,6 +107,7 @@ module.exports = function registerChatList(vscode, subscriptions, server, conver
         }),
         view.onDidChangeVisibility(({ visible }) => {
             if (visible) void refresh();
+            else { clearTimeout(timer); revision++; }
         }),
         server.registerInternalNotificationHandler(({ method }) => {
             if (!view.visible || !changes.has(method)) return;

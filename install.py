@@ -74,6 +74,39 @@ def independent_tabs(host):
     return source.encode()
 
 
+def visible_timeout(host):
+    """復元時に非表示のタブは描画されないことがある。表示中だけ起動を監視する。"""
+    source = host.decode()
+    start = source.index("async initializeWebview(")
+    end = source.index("}onPanelReady(", start)
+    body = source[start:end]
+    (panel, sidebar, timer, cls), = re.findall(
+        r'async initializeWebview\((\w+)\).*?,(\w+)="onDidChangeVisibility"in \1,.*?let (\w+)=new (\w+)\(',
+        body, re.S)
+    if not body.endswith("," + timer + ".start()"):
+        raise ValueError("起動監視の開始箇所が変わりました")
+    marker = cls + "=class{constructor(t){this.onTimeout=t}timeout;disposed=!1;"
+    if source.count(marker) != 1 or "handleStartupPhase(t)" not in source:
+        raise ValueError("起動監視の形式が変わりました")
+    watch = (
+        f'if({sidebar}){{{timer}.start();return}}'
+        f'{timer}.watchPanel({panel})'
+    )
+    source = source[:end-len(timer+".start()")-1] + ";" + watch + source[end:]
+    methods = (
+        'watchPanel(panel){if(this.disposed)return;'
+        'const sync=()=>{if(panel.visible)this.start();'
+        'else if(this.timeout!=null){clearTimeout(this.timeout);this.timeout=void 0}};'
+        'this.visibilityListener=panel.onDidChangeViewState(sync);sync()}'
+    )
+    source = source.replace(marker, marker + methods)
+    pos = source.index("dispose(){this.disposed=!0,", source.index(marker))
+    if pos - source.index(marker) > 1200:
+        raise ValueError("起動監視の解除箇所が変わりました")
+    pos += len("dispose(){")
+    return (source[:pos] + "this.visibilityListener?.dispose();this.visibilityListener=void 0;" + source[pos:]).encode()
+
+
 def replace_file(path, data):
     temp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
     try:
@@ -91,6 +124,8 @@ def main():
     records = json.loads((base / "extensions.json").read_bytes())
     record, = (entry for entry in records if entry["identifier"]["id"] == "openai.chatgpt")
     root = base / record["relativeLocation"]
+    if root.name != "openai.chatgpt-26.1209.32027-win32-x64":
+        raise RuntimeError("対象は Codex 26.1209.32027 Windows x64 です。変更はありません")
     backup = Path(os.environ["LOCALAPPDATA"]) / "CodexTabs" / root.name
     host = root / "out" / "extension.js"
     manifest = root / "package.json"
@@ -104,24 +139,42 @@ def main():
 
     originals = {path: (backup / path.name).read_bytes() for path in (host, manifest)}
     previous_host = update_host(originals[host])
+    tabs_host = independent_tabs(previous_host)
+    monitored = visible_timeout(tabs_host)
+    spinner = b'async createNewPanel(){'
+    if monitored.count(spinner) != 1 or b'mt.commands.executeCommand("vscode.openWith",t,e.customEditorViewType' not in monitored:
+        raise RuntimeError("未検証のタブ構成です")
+    fast = monitored.replace(spinner,spinner+'mt.window.setStatusBarMessage("$(loading~spin) Codex を開いています…",1200);'.encode())
     patched = {
         module: Path(__file__).with_name(module.name).read_bytes(),
-        host: independent_tabs(previous_host),
+        host: fast,
         manifest: update_manifest(originals[manifest]),
     }
     for path in (host, manifest):
         known = (originals[path], patched[path])
         if path == host:
-            known += (previous_host,)
+            known += (previous_host, tabs_host, monitored)
         if path.read_bytes() not in known:
             raise RuntimeError(f"別の変更を検出しました {path}")
     for path in (host, module):
         subprocess.run(["node", "--check"], input=patched[path], check=True)
 
+    import compact
+    import hashlib
+    if module.exists() and module.read_bytes() != patched[module]:
+        digest = hashlib.sha256(module.read_bytes().replace(b"\r\n",b"\n")).hexdigest()
+        if digest != "2e604b6a76c25eb38e1b7ea49003999877e479c8d7e5a3be1cb37d6c75111214":
+            raise RuntimeError("別の履歴修正があるため処理を止めました")
+    ui = compact.prepare(root, backup.parent / "compact-ui" / root.name, args.restore)
+    patched.update(ui)
+    if args.restore:
+        originals.update(ui)
     before = {path: path.read_bytes() if path.exists() else None for path in patched}
     written = []
     try:
         for path, data in (originals if args.restore else patched).items():
+            if (path.read_bytes() if path.exists() else None) != before[path]:
+                raise RuntimeError("適用中にファイルが変更されました")
             if before[path] != data:
                 replace_file(path, data)
                 written.append(path)
