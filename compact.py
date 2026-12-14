@@ -65,7 +65,23 @@ def activity(source):
     return source + '\n' + Path(__file__).with_name("shell.js").read_text(encoding="utf8")
 
 
-def render(relative, original, legacy=False):
+def title_bridge(source, second):
+    # Report only the committed local composer ID through the existing VS Code API.
+    def hook(text, module, component, react):
+        header = module + '(e,s,o){'
+        text = once(text, header, header+'const tabsApi=()=>o("QxyQ").F;')
+        effect = ('(0,' + react + '.useEffect)(()=>{const id=e.conversationId;'
+                  'if(typeof id==="string"&&(e.hostId==null||e.hostId==="local"))'
+                  'tabsApi().postMessage({type:"codex-tabs-active-id",id})},[e.conversationId,e.hostId]);')
+        marker = "function " + component + "(e){let "
+        return once(text, marker, "function "+component+"(e){"+effect+"let ")
+    source = hook(source, "r0sx", "ee", "m" if second else "u")
+    if second:
+        source = hook(source, "M3Cr", "$", "n")
+    return source
+
+
+def render(relative, original, legacy=False, v110=False):
     source = original.decode()
     if relative == "index.html":
         css = Path(__file__).with_name("compact.css").read_text(encoding="utf8")
@@ -73,6 +89,8 @@ def render(relative, original, legacy=False):
     else:
         name = Path(relative).name
         source = activity(source) if name.startswith("199201.") else permissions(source, name.startswith("420138."))
+        if not legacy and not v110 and not name.startswith("199201."):
+            source = title_bridge(source, name.startswith("420138."))
         subprocess.run(["node", "--input-type=module", "--check"], input=source.encode(), check=True)
     if not legacy:
         if relative == "index.html":
@@ -94,7 +112,7 @@ def prepare(root, backup, restore=False):
         if sha256(original).hexdigest().upper() != digest:
             raise RuntimeError(f"未検証の版または別の変更があります {path}")
         changed = render(relative, original)
-        if live not in (original, changed) and live != render(relative, original, legacy=True):
+        if live not in (original, changed) and live != render(relative, original, legacy=True) and live != render(relative, original, v110=True):
             raise RuntimeError(f"別の変更を検出しました {path}")
         if not copy.exists():
             copy.parent.mkdir(parents=True, exist_ok=True)

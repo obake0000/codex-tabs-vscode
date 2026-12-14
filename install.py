@@ -107,6 +107,30 @@ def visible_timeout(host):
     return (source[:pos] + "this.visibilityListener?.dispose();this.visibilityListener=void 0;" + source[pos:]).encode()
 
 
+def title_tracking(host):
+    source = host.decode()
+    # Replace the one-time preview lookup with a disposable, per-editor binding.
+    start = source.index("await this.initializeWebview(r),i!=null&&(async()=>{")
+    end = source.index("}registerOnDidDisposeForWebviewPanel(", start)
+    if "await YKe(this.codexMcpConnection,i)" not in source[start:end]:
+        raise RuntimeError("タブ名の取得方法が変わりました")
+    register = 'require("./chat-list.js").bindTitle'
+    source = source[:start] + (
+        'i!=null&&'+register+'(r,i,this.codexMcpConnection,YKe,()=>this.isPanelAlive(r)),'
+        'await this.initializeWebview(r)') + source[end:]
+    anchor = "async handleMessage(t,r){if(!unt(r))switch(r.type){"
+    if source.count(anchor) != 1:
+        raise RuntimeError("メッセージ受信部分が変わりました")
+    handler = ('if(r?.type==="codex-tabs-active-id"||'
+               '(r?.type==="mcp-request"&&r.request?.method==="turn/start"&&r.hostId==="local")){'
+               'const panel=this.findPanelByWebview(t);'
+               'if(panel&&this.editorPanels.get(panel)?.isChat)'+register+
+               '(panel,r.type==="codex-tabs-active-id"?r.id:r.request.params?.threadId,'
+               'this.codexMcpConnection,YKe,()=>this.isPanelAlive(panel));'
+               'if(r.type==="codex-tabs-active-id")return;}')
+    return source.replace(anchor,anchor.split("{")[0]+"{"+handler+anchor.split("{",1)[1]).encode()
+
+
 def replace_file(path, data):
     temp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
     try:
@@ -147,13 +171,13 @@ def main():
     fast = monitored.replace(spinner,spinner+'mt.window.setStatusBarMessage("$(loading~spin) Codex を開いています…",1200);'.encode())
     patched = {
         module: Path(__file__).with_name(module.name).read_bytes(),
-        host: fast,
+        host: title_tracking(fast),
         manifest: update_manifest(originals[manifest]),
     }
     for path in (host, manifest):
         known = (originals[path], patched[path])
         if path == host:
-            known += (previous_host, tabs_host, monitored)
+            known += (previous_host, tabs_host, monitored, fast)
         if path.read_bytes() not in known:
             raise RuntimeError(f"別の変更を検出しました {path}")
     for path in (host, module):
@@ -163,7 +187,7 @@ def main():
     import hashlib
     if module.exists() and module.read_bytes() != patched[module]:
         digest = hashlib.sha256(module.read_bytes().replace(b"\r\n",b"\n")).hexdigest()
-        if digest != "2e604b6a76c25eb38e1b7ea49003999877e479c8d7e5a3be1cb37d6c75111214":
+        if digest not in ("02bce873af36ca59892dd104effd68d3625c17b7d8bc8c71ca5c620143d0b493", "2e604b6a76c25eb38e1b7ea49003999877e479c8d7e5a3be1cb37d6c75111214"):
             raise RuntimeError("別の履歴修正があるため処理を止めました")
     ui = compact.prepare(root, backup.parent / "compact-ui" / root.name, args.restore)
     patched.update(ui)

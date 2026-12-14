@@ -118,3 +118,53 @@ module.exports = function registerChatList(vscode, subscriptions, server, conver
     );
     if (view.visible) void refresh();
 };
+const panelStates = new WeakMap();
+const validId = id => typeof id === "string" && /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(id);
+const cleanTitle = value => typeof value === "string"
+    ? value.replace(/[\u0000-\u001f\u007f\u202a-\u202e\u2066-\u2069]/g, " ").replace(/\s+/g," ").trim() : "";
+
+// The view that owns the conversation identifies itself. Never guess from focus.
+module.exports.bindTitle = function(panel, id, server, lookup, alive) {
+    if (!validId(id) || !alive()) return;
+    const previous = panelStates.get(panel);
+    if (previous?.id === id) return;
+    previous?.dispose();
+    let token = 0, timer, closed = false, settled = false;
+    const active = () => !closed && alive() && panelStates.get(panel)?.id === id;
+    function show(value) {
+        const title = cleanTitle(value);
+        if (!title || !active()) return;
+        const chars = Array.from(title);
+        panel.title = chars.length > 30 ? chars.slice(0,30).join("")+"…" : title;
+    }
+    async function read() {
+        if (!active()) return;
+        const seq = ++token;
+        try {
+            const title = await lookup(server,id);
+            if (active() && seq === token && !settled) show(title);
+        } catch { /* Keep the existing tab name until the next matching update. */ }
+    }
+    function retry(ms) {
+        clearTimeout(timer);
+        if (!settled) timer = setTimeout(read,ms);
+    }
+    const sub = server.registerInternalNotificationHandler(({method,params}) => {
+        if (!active() || (params?.threadId ?? params?.thread?.id) !== id) return;
+        const title = method === "thread/name/updated" ? cleanTitle(params.threadName) : "";
+        if (title) {
+            ++token; settled = true; clearTimeout(timer); show(title);
+        } else if (!settled && (method === "turn/completed" || method === "turn/started" || method === "thread/started")) {
+            retry(method === "turn/completed" ? 650 : 220);
+        }
+    });
+    const close = panel.onDidDispose(dispose);
+    function dispose() {
+        if (closed) return;
+        closed = true; ++token; clearTimeout(timer);
+        sub.dispose(); close.dispose(); panelStates.delete(panel);
+    }
+    panelStates.set(panel,{id,dispose});
+    void read();
+    retry(1600);
+};
