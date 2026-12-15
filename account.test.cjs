@@ -8,6 +8,7 @@ const emailA = "alice.longname@example.com";
 const emailB = "bob.second@example.net";
 
 function makeHarness({ account = { type: "chatgpt", email: emailA, planType: "plus", workspaceName: "Personal" }, sessions, fail = {}, loginResult, accountDelay } = {}) {
+    let provider;
     const calls = [];
     const handlers = new Set();
     const commands = new Map();
@@ -25,6 +26,9 @@ function makeHarness({ account = { type: "chatgpt", email: emailA, planType: "pl
                 if (accountDelay) await accountDelay;
                 return { result: { account, userId: account?.type === "chatgpt" ? "user-a" : null, requiresOpenaiAuth: false, workspaceRouting: null } };
             }
+            if (method === "account/rateLimits/read") return {result:{rateLimits:{
+                primary:{windowDurationMins:300,usedPercent:10},secondary:{windowDurationMins:10080,usedPercent:11}
+            }}};
             if (method === "accountSession/list") return { result: sessions ?? { activeSessionId: null, sessions: [] } };
             if (method === "accountSession/switch") return { result: sessions ?? { activeSessionId: params.sessionId, sessions: [] } };
             if (method === "account/login/start") return { result: loginResult ?? { type: "chatgpt", loginId: "login-1", authUrl: "https://auth.openai.com/codex/login" } };
@@ -42,6 +46,11 @@ function makeHarness({ account = { type: "chatgpt", email: emailA, planType: "pl
     const vscode = {
         StatusBarAlignment: { Left: 1 },
         window: {
+            registerWebviewViewProvider(id,p) {
+                assert.equal(id,"chatgpt.accountSettings");
+                provider=p;
+                return {dispose(){}};
+            },
             createStatusBarItem() { return status; },
             async showQuickPick(items, options) {
                 picks.push({ items, options });
@@ -69,7 +78,22 @@ function makeHarness({ account = { type: "chatgpt", email: emailA, planType: "pl
     const choose = matcher => { pickMatcher = matcher; };
     const chooseLabel = text => choose(items => items.find(item => String(item.label).includes(text)));
     const notify = method => { for (const fn of [...handlers]) fn({ method, params: {} }); };
-    return { api, status, calls, handlers, commands, picks, warnings, opened, subscriptions, choose, chooseLabel,
+    async function panel(){
+        let handle;
+        const events=[];
+        const sub=()=>({dispose(){}});
+        const webview={
+            onDidReceiveMessage(fn){handle=fn;return sub();},
+            postMessage(msg){events.push(msg);return true;}
+        };
+        const view={visible:true,webview,onDidDispose:sub,onDidChangeVisibility:sub};
+        provider.resolveWebviewView(view);
+        assert(!webview.html.includes(emailA));
+        await handle({action:"ready"});
+        await new Promise(resolve=>setImmediate(resolve));
+        return {view,latest:()=>events.at(-1),send:(action,revision=events.at(-1).revision)=>handle({action,revision})};
+    }
+    return { panel,setAccount(a){account=a;},api, status, calls, handlers, commands, picks, warnings, opened, subscriptions, choose, chooseLabel,
         setWarningChoice(value) { warningChoice = value; }, notify, get disposed() { return disposed; } };
 }
 
@@ -204,4 +228,60 @@ test("notification and stale delayed refresh cannot replace newer account state"
     await new Promise(resolve => setImmediate(resolve));
     assert.equal(h.status.text.includes("undefined"), false);
     assert(h.calls.filter(c => c.method === "account/read").length >= 2);
+});
+
+test("settings show exact identity and usage, block invalid or stale requests, confirm before logout", async()=>{
+    const h=makeHarness();
+    const p=await h.panel();
+    assert.equal(p.latest().email,emailA);
+    assert.deepEqual(p.latest().usage,[{label:"5時間",percent:10},{label:"週間",percent:11}]);
+    await p.send("login");
+    await p.send("logout",p.latest().revision-1);
+    assert.equal(h.warnings.length,0);
+    await p.send("logout");
+    assert.equal(h.warnings.length,1);
+    assert(!h.calls.some(c=>c.method==="account/logout"));
+    h.setWarningChoice("ログアウト");
+    h.setAccount({type:"chatgpt",email:emailB});
+    await p.send("logout");
+    assert(!h.calls.some(c=>c.method==="account/logout"));
+    assert.equal(p.latest().email,emailB);
+    await p.send("logout");
+    assert.equal(h.calls.filter(c=>c.method==="account/logout").length,1);
+    assert.equal(h.picks.length,0);
+});
+
+test("settings switch offers only saved sessions and browser login",async()=>{
+    const h=makeHarness({sessions:{activeSessionId:"s1",sessions:[
+        session("s1",emailA,true),session("s2",emailB,false,[{accountId:"ws-b",name:"Work",kind:null}])
+    ]}});
+    const p=await h.panel();
+    h.choose(items=>items.find(i=>i.kind==="switch"));
+    h.setWarningChoice("切り替える");
+    await p.send("switch");
+    assert.deepEqual(h.picks.at(-1).items.map(i=>i.kind),["switch","login"]);
+    assert(h.calls.some(c=>c.method==="accountSession/switch"&&c.params.sessionId==="s2"));
+});
+
+test("signed out settings start login and can cancel only this login",async()=>{
+    const h=makeHarness({account:null});
+    const p=await h.panel();
+    assert.equal(p.latest().state,"signedOut");
+    h.setWarningChoice("ログイン");
+    await p.send("login");
+    assert.equal(h.opened.length,1);
+    assert.equal(p.latest().state,"waiting");
+    await p.send("cancel");
+    assert(h.calls.some(c=>c.method==="account/login/cancel"&&c.params.loginId==="login-1"));
+    assert.equal(p.latest().state,"signedOut");
+});
+
+test("settings omit unavailable limits and ignore hidden view messages",async()=>{
+    const h=makeHarness({fail:{"account/rateLimits/read":new Error()}});
+    const p=await h.panel();
+    assert.deepEqual(p.latest().usage,[]);
+    assert.equal(p.latest().email,emailA);
+    p.view.visible=false;
+    await p.send("logout");
+    assert.equal(h.warnings.length,0);
 });

@@ -7,7 +7,7 @@ import subprocess
 from pathlib import Path
 
 
-def update_manifest(original, with_account=True):
+def update_manifest(original, with_account=True, settings=True):
     package = json.loads(original)
     contributions = package["contributes"]
     commands = {item["command"]: item for item in contributions["commands"]}
@@ -24,6 +24,23 @@ def update_manifest(original, with_account=True):
         "id": container, "title": "Codex チャット", "icon": new_tab["icon"]["dark"]
     })
     contributions["views"][container] = [{"id": view, "name": "チャット一覧"}]
+    if settings and with_account:
+        contributions["views"][container] = [
+            {"id":"chatgpt.accountSettings","name":"Codex のアカウント設定",
+             "type":"webview","initialSize":2,"visibility":"visible"},
+            {"id":view,"name":"チャット一覧","initialSize":5}
+        ]
+        settings_cmd = "chatgpt.history.showSettings"
+        contributions["commands"].append({"command": settings_cmd, "title":"Codex 設定",
+                                          "category":"Codex","icon":"$(gear)"})
+        contributions["menus"].setdefault("view/title", []).append({
+            "command":settings_cmd, "group":"navigation@0",
+            "when":"view == chatgpt.sidebarView || view == chatgpt.sidebarSecondaryView || view == chatgpt.history"
+        })
+        contributions["menus"]["editor/title"].append({
+            "command":settings_cmd,"group":"navigation@98",
+            "when":"activeCustomEditorId == chatgpt.conversationEditor || activeEditor == chatgpt.conversationEditor"
+        })
     actions = [("new", "新しいチャットをタブで開く", "plus"), ("refresh", "一覧を更新", "refresh")]
     if with_account:
         actions.insert(0, ("account", "アカウントを確認・切り替え・ログイン・ログアウト", "account"))
@@ -32,9 +49,10 @@ def update_manifest(original, with_account=True):
         contributions["commands"].append({
             "command": command, "title": title, "category": "Codex", "icon": f"$({icon})"
         })
-        contributions["menus"].setdefault("view/title", []).append({
-            "command": command, "when": f"view == {view}", "group": f"navigation@{order + 1}"
-        })
+        if name != "account" or not settings:
+            contributions["menus"].setdefault("view/title", []).append({
+                "command": command, "when": f"view == {view}", "group": f"navigation@{order + 1}"
+            })
         if name != "account":
             contributions["menus"].setdefault("commandPalette", []).append({
                 "command": command, "when": "false"
@@ -161,8 +179,9 @@ def main():
     host = root / "out" / "extension.js"
     manifest = root / "package.json"
     module = host.with_name("chat-list.js")
+    panel = host.with_name("account-panel.js")
     if not backup.exists():
-        if args.restore or module.exists():
+        if args.restore or module.exists() or panel.exists():
             raise RuntimeError("元ファイルの控えを確認してください")
         backup.mkdir(parents=True)
         for path in (host, manifest):
@@ -177,6 +196,7 @@ def main():
         raise RuntimeError("未検証のタブ構成です")
     fast = monitored.replace(spinner,spinner+'mt.window.setStatusBarMessage("$(loading~spin) Codex を開いています…",1200);'.encode())
     patched = {
+        panel: Path(__file__).with_name(panel.name).read_bytes(),
         module: Path(__file__).with_name(module.name).read_bytes(),
         host: title_tracking(fast),
         manifest: update_manifest(originals[manifest]),
@@ -186,10 +206,13 @@ def main():
         if path == host:
             known += (previous_host, tabs_host, monitored, fast, title_tracking(fast, prompts=False))
         else:
-            known += (update_manifest(originals[manifest], with_account=False),)
+            known += (update_manifest(originals[manifest], with_account=False),
+                      update_manifest(originals[manifest], settings=False))
         if path.read_bytes() not in known:
             raise RuntimeError(f"別の変更を検出しました {path}")
-    for path in (host, module):
+    if panel.exists() and panel.read_bytes().replace(b"\r\n",b"\n") != patched[panel].replace(b"\r\n",b"\n"):
+        raise RuntimeError("別の設定画面があるため中止しました")
+    for path in (host, module, panel):
         subprocess.run(["node", "--check"], input=patched[path], check=True)
 
     import compact
@@ -198,7 +221,8 @@ def main():
         digest = hashlib.sha256(module.read_bytes().replace(b"\r\n",b"\n")).hexdigest()
         if digest not in ("02bce873af36ca59892dd104effd68d3625c17b7d8bc8c71ca5c620143d0b493", "2e604b6a76c25eb38e1b7ea49003999877e479c8d7e5a3be1cb37d6c75111214",
                           "853162437df38f5c7fd971072f19d5c5c1c1d7c0a2455eb9da27752c7b9ef5c6",
-                          "74ef25a57fe27a3818a2bd75504531c387db463c492f63763e590da814e49613"):
+                          "74ef25a57fe27a3818a2bd75504531c387db463c492f63763e590da814e49613",
+                          "af11c5963cadd0e5d29835af5cb22c3164735c842eb8265079dbfa57b31c7cc1"):
             raise RuntimeError("別の履歴修正があるため処理を止めました")
     ui = compact.prepare(root, backup.parent / "compact-ui" / root.name, args.restore)
     patched.update(ui)
@@ -213,8 +237,13 @@ def main():
             if before[path] != data:
                 replace_file(path, data)
                 written.append(path)
-        if args.restore and before[module] == patched[module]:
-            module.unlink()
+        if args.restore:
+            for path in (module, panel):
+                if before[path] is not None:
+                    if path.read_bytes()!=before[path]:
+                        raise RuntimeError("復元中にファイルが変更されました")
+                    path.unlink()
+                    written.append(path)
     except Exception:
         for path in reversed(written):
             if before[path] is None:

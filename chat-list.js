@@ -207,6 +207,11 @@ module.exports.bindTitle = function(panel, id, server, lookup, alive) {
 module.exports.registerAccount = function registerAccount(vscode, subscriptions, server) {
     const command = "chatgpt.history.account";
     const ui = vscode.window;
+    const settingsId = "chatgpt.accountSettings";
+    let lastIdentity, usage = [], fetched = 0, usageSeq = 0;
+    const settings = ui.registerWebviewViewProvider ? require("./account-panel").register(vscode,subscriptions,{
+        id:settingsId, brand:"Codex", run:action=>menu(action),refresh:()=>refresh(true)
+    }) : null;
     const bar = ui.createStatusBarItem(command, vscode.StatusBarAlignment.Left, 86);
     bar.name = "Codex のアカウント";
     bar.command = command;
@@ -231,6 +236,24 @@ module.exports.registerAccount = function registerAccount(vscode, subscriptions,
         bar.tooltip = "Codex 拡張のアカウントを確認・切り替え・ログイン・ログアウト";
         bar.show();
     }
+    function display(r) {
+        const a=r?.account;
+        settings?.update({
+            state:waiting?"waiting":!r?"unknown":a?"signedIn":"signedOut",
+            email:a?.type==="chatgpt"?plain(a.email):"",
+            details:waiting?"ブラウザーでログインを完了してください。":!a?"":
+                a.type==="chatgpt"?[!a.email?"メール不明":"",plain(a.workspaceName),
+                    plain(a.planType)].filter(Boolean).join(" · "):describe(a),
+            canSwitch:a?.type==="chatgpt",usage
+        });
+    }
+    function meters(limits) {
+        return [limits?.primary,limits?.secondary].filter(w=>w &&
+            Number.isFinite(w.usedPercent)&&w.windowDurationMins>0).map(w=>{
+            const n=w.windowDurationMins;
+            return {label:n===10080?"週間":n%1440===0?n/1440+"日":n%60===0?n/60+"時間":n+"分",percent:w.usedPercent};
+        });
+    }
     async function call(method, params) {
         let timer;
         try {
@@ -247,16 +270,34 @@ module.exports.registerAccount = function registerAccount(vscode, subscriptions,
             (r.account !== null && !r.account?.type)) throw new Error("account unavailable");
         return r;
     }
-    async function refresh() {
+    async function refresh(force=false) {
         const seq = ++revision;
         try {
             const r = await read();
             if (closed || seq !== revision) return;
             const a = r.account;
+            const key=identity(r);
+            if (key!==lastIdentity) {
+                usage=[]; fetched=0; usageSeq++; lastIdentity=key;
+            }
             render(waiting ? "認証待ち" : a?.type === "chatgpt" ? short(a.email) : describe(a));
+            display(r);
+            if (settings?.visible && a?.type==="chatgpt" && !waiting &&
+                (force || Date.now()-fetched>60000)) {
+                const ticket=++usageSeq;
+                fetched=Date.now();
+                void call("account/rateLimits/read",{}).then(data=>{
+                    if (!closed && usageSeq===ticket && lastIdentity===key) {
+                        usage=meters(data?.rateLimits);display(r);
+                    }
+                }).catch(()=>{if (!closed && usageSeq===ticket) {usage=[];display(r);}});
+            }
             return r;
         } catch {
-            if (!closed && seq === revision) render("確認できません");
+            if (!closed && seq === revision) {
+                usageSeq++;lastIdentity=undefined;usage=[];
+                render("確認できません");display(null);
+            }
         }
     }
     async function sessions() {
@@ -304,6 +345,7 @@ module.exports.registerAccount = function registerAccount(vscode, subscriptions,
         }
         if (waiting !== id || closed) return;
         render("認証待ち");
+        display(null);
         expiry = setTimeout(() => {
             if (waiting !== id || closed) return;
             stopWaiting();
@@ -315,14 +357,19 @@ module.exports.registerAccount = function registerAccount(vscode, subscriptions,
         const a = r.account;
         return JSON.stringify([r.userId,a?.type,a?.email,a?.workspaceName]);
     }
-    async function menu() {
+    async function menu(action) {
         if (choosing || closed) return;
+        const prior=lastIdentity;
         choosing = true;
         try {
             const r = await refresh();
             if (closed) return;
+            if (action && (!r || prior!==identity(r))) {
+                void ui.showWarningMessage("現在のアカウントを再確認してください。変更はしていません。");
+                return;
+            }
             const a = r?.account;
-            const list = a?.type === "chatgpt" || a === null ? await sessions() : undefined;
+            const list = (!action || action==="switch") && (a?.type === "chatgpt" || a === null) ? await sessions() : undefined;
             const options = [];
             if (waiting) {
                 options.push({label:"$(close) 今回のログインを中止",kind:"cancel",id:waiting});
@@ -335,8 +382,9 @@ module.exports.registerAccount = function registerAccount(vscode, subscriptions,
                 if (a) options.push({label:"$(sign-out) ログアウト", kind:"logout"});
             }
             options.push({label:"$(refresh) 表示を更新", kind:"refresh"});
-            const pick = await ui.showQuickPick(options, {
-                title:"Codex 拡張  ·  " + (r ? describe(a) : "確認できません"),
+            const pick = action && action!=="switch" ? options.find(x=>x.kind===action) :
+                await ui.showQuickPick(action==="switch" ? options.filter(x=>["switch","login"].includes(x.kind)) : options, {
+                title:"Codex のアカウント設定  ·  " + (r ? describe(a) : "確認できません"),
                 placeHolder: waiting ? "ブラウザーでの本人確認を待っています" :
                     "このPCのCodexで使うアカウントを選択", matchOnDescription:true
             });
@@ -355,13 +403,13 @@ module.exports.registerAccount = function registerAccount(vscode, subscriptions,
                 void ui.showWarningMessage("Codex が作業中です。完了してからアカウントを変更してください。");
                 return;
             }
-            const action = {switch:"切り替える",login:"ログイン",logout:"ログアウト"}[pick.kind];
+            const buttonLabel = {switch:"切り替える",login:"ログイン",logout:"ログアウト"}[pick.kind];
             const question = pick.kind === "switch" ? pick.who+"（"+pick.workspace+"）に切り替えますか？" :
                 pick.kind === "login" ? "ブラウザーでChatGPTにログインしますか？" : "Codexからログアウトしますか？";
             const ok = await ui.showWarningMessage(question, {modal:true,
                 detail:"現在  "+describe(a)+"\nこのPCで同じ認証を使うCodexの全タブ・別のウィンドウ・CLIにも影響します。作業を保存してから進めてください。履歴はPCに残ります。"
-            },action);
-            if (ok !== action || closed) return;
+            },buttonLabel);
+            if (ok !== buttonLabel || closed) return;
             // A second window may have switched while the picker was open.
             const fresh = await read();
             const updated = list ? await sessions() : undefined;
@@ -396,13 +444,15 @@ module.exports.registerAccount = function registerAccount(vscode, subscriptions,
                     s.selectedWorkspaceAccountId === pick.accountId &&
                     (!s.email || !after.account.email || s.email === after.account.email))) {
                 void ui.showInformationMessage("Codexのアカウントを切り替えました。");
-            } else void ui.showWarningMessage("切り替え先を確認できません。人物アイコンから表示を更新してください。");
+            } else void ui.showWarningMessage("切り替え先を確認できません。Codex のアカウント設定で更新してください。");
         } catch {
             await refresh();
-            void ui.showErrorMessage("Codexの操作を確認できませんでした。人物アイコンから現在の状態をご確認ください。");
+            void ui.showErrorMessage("Codex のアカウント設定で現在の状態を確認してください。");
         } finally { choosing = false; }
     }
-    subscriptions.push(bar, vscode.commands.registerCommand(command,menu),
+    subscriptions.push(bar, vscode.commands.registerCommand(command,()=>menu()),
+        vscode.commands.registerCommand("chatgpt.history.showSettings",()=>
+            vscode.commands.executeCommand(settingsId+".focus")),
         server.registerInternalNotificationHandler(({method,params}) => {
             if (closed) return;
             const id = params?.threadId;
@@ -414,7 +464,9 @@ module.exports.registerAccount = function registerAccount(vscode, subscriptions,
                 stopWaiting();
                 if (!params.success) void ui.showWarningMessage("ログインが完了しませんでした。");
             }
-            if (method === "account/updated" || method === "account/login/completed") void refresh();
+            if (method === "account/updated" || method === "account/login/completed") {
+                usageSeq++;usage=[];fetched=0;void refresh();
+            }
         }),
         {dispose(){ closed = true; revision++; stopWaiting(); active.clear(); }}
     );
