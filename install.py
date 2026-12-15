@@ -110,7 +110,7 @@ def visible_timeout(host):
     return (source[:pos] + "this.visibilityListener?.dispose();this.visibilityListener=void 0;" + source[pos:]).encode()
 
 
-def title_tracking(host):
+def title_tracking(host, prompts=True):
     source = host.decode()
     # Replace the one-time preview lookup with a disposable, per-editor binding.
     start = source.index("await this.initializeWebview(r),i!=null&&(async()=>{")
@@ -131,6 +131,10 @@ def title_tracking(host):
                '(panel,r.type==="codex-tabs-active-id"?r.id:r.request.params?.threadId,'
                'this.codexMcpConnection,YKe,()=>this.isPanelAlive(panel));'
                'if(r.type==="codex-tabs-active-id")return;}')
+    if prompts:
+        handler += ('if(r?.type==="codex-tabs-prompts"){const panel=this.findPanelByWebview(t);'
+                    'if(panel&&this.editorPanels.get(panel)?.isChat)'
+                    'return require("./chat-list.js").prompts(panel,t,this.codexMcpConnection,r);return;}')
     return source.replace(anchor,anchor.split("{")[0]+"{"+handler+anchor.split("{",1)[1]).encode()
 
 
@@ -180,7 +184,7 @@ def main():
     for path in (host, manifest):
         known = (originals[path], patched[path])
         if path == host:
-            known += (previous_host, tabs_host, monitored, fast)
+            known += (previous_host, tabs_host, monitored, fast, title_tracking(fast, prompts=False))
         else:
             known += (update_manifest(originals[manifest], with_account=False),)
         if path.read_bytes() not in known:
@@ -193,7 +197,8 @@ def main():
     if module.exists() and module.read_bytes() != patched[module]:
         digest = hashlib.sha256(module.read_bytes().replace(b"\r\n",b"\n")).hexdigest()
         if digest not in ("02bce873af36ca59892dd104effd68d3625c17b7d8bc8c71ca5c620143d0b493", "2e604b6a76c25eb38e1b7ea49003999877e479c8d7e5a3be1cb37d6c75111214",
-                          "853162437df38f5c7fd971072f19d5c5c1c1d7c0a2455eb9da27752c7b9ef5c6"):
+                          "853162437df38f5c7fd971072f19d5c5c1c1d7c0a2455eb9da27752c7b9ef5c6",
+                          "74ef25a57fe27a3818a2bd75504531c387db463c492f63763e590da814e49613"):
             raise RuntimeError("別の履歴修正があるため処理を止めました")
     ui = compact.prepare(root, backup.parent / "compact-ui" / root.name, args.restore)
     patched.update(ui)

@@ -8,6 +8,7 @@ import subprocess
 from install import replace_file
 
 FILES = {
+    "assets/async/639387.b117cce47e.js": "8E1A639FBC6F9D70E1C351BA46183C0AB28832DA7830EE7D68AF990F5DBA9B30",
     "index.html": "BC525C37762FE41F7B995F5F762359B1E5F648ABF2D0869B9FA73592B32142BB",
     "assets/async/307804.d142693aa4.js": "41592A381BE7BF4EAC8FA000B4FEC31F6EA50363AE11787414449CDEC2A8F247",
     "assets/async/420138.cd81963769.js": "318DC9F6593593D130C382FBCE48555F0F10B78AFB947A689CDD6F91F7428E3C",
@@ -83,6 +84,17 @@ def title_bridge(source, second):
 
 def render(relative, original, legacy=False, v110=False):
     source = original.decode()
+    if Path(relative).name.startswith("639387."):
+        if legacy or v110:
+            return original
+        header = 'EBUo(e,t,n){n.d(t,{A:()=>tv});'
+        source = once(source, header, header+'const tabsPromptApi=()=>n("QxyQ").F;')
+        marker = 'let tG=n,tH=(0,P.a$)();'
+        source = once(source, marker, marker+
+            '(0,d.useEffect)(()=>tabsPromptHistory(tH,tk,tabsPromptApi),[tH,tk,tH.view]);')
+        source += '\n;' + Path(__file__).with_name("prompt-history.js").read_text(encoding="utf-8")
+        subprocess.run(["node","--input-type=module","--check"],input=source.encode(),check=True)
+        return source.encode()
     if relative == "index.html":
         css = Path(__file__).with_name("compact.css").read_text(encoding="utf8")
         source = once(source, "</head>", '<style id="mae-compact">\n' + css + '\n</style></head>')

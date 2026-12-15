@@ -120,6 +120,38 @@ module.exports = function registerChatList(vscode, subscriptions, server, conver
     if (view.visible) void refresh();
 };
 const panelStates = new WeakMap();
+// Read on demand. Resolve the thread from this panel's binding, never from
+// an arbitrary thread id or an editor that merely happens to have focus.
+module.exports.prompts = async function prompts(panel, webview, server, request) {
+    const state = panelStates.get(panel);
+    if (!state || !panel.visible || panel.webview !== webview ||
+        state.id !== request.id || !Number.isSafeInteger(request.seq)) return;
+    const reply = {type:"codex-tabs-prompts-result",id:state.id,seq:request.seq};
+    try {
+        const cursor = request.more ? state.cursor : null;
+        if (request.more && !cursor) return;
+        state.seq = request.seq;
+        const {result,error} = await server.request("thread/turns/list", {
+            threadId:state.id,limit:20,sortDirection:"desc",itemsView:"summary",cursor
+        });
+        if (error || !Array.isArray(result?.data)) throw new Error("unavailable");
+        if (panelStates.get(panel)!==state || state.seq!==request.seq) return;
+        const texts=[];
+        for (const turn of result.data) {
+            for (const item of [...(turn.items || [])].reverse()) {
+                if (item.type !== "userMessage" || !Array.isArray(item.content)) continue;
+                const text=item.content.filter(p=>p.type==="text" && typeof p.text==="string")
+                    .map(p=>p.text).join("\n");
+                if (!text.trim() || /^\s*(?:<send_user_message_question_reply>|<turn_aborted>|<environment_context>|# AGENTS\.md instructions[^\n]*\n\s*<INSTRUCTIONS>)/.test(text)) continue;
+                texts.push(text);
+            }
+        }
+        state.cursor = result.nextCursor || null;
+        Object.assign(reply,{texts,more:!!state.cursor});
+    } catch { reply.failed=true; }
+    if (panelStates.get(panel)===state && panel.visible && state.seq===request.seq)
+        await webview.postMessage(reply).catch(()=>{});
+};
 const validId = id => typeof id === "string" && /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(id);
 const cleanTitle = value => typeof value === "string"
     ? value.replace(/[\u0000-\u001f\u007f\u202a-\u202e\u2066-\u2069]/g, " ").replace(/\s+/g," ").trim() : "";
