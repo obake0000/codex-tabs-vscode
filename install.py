@@ -7,7 +7,7 @@ import subprocess
 from pathlib import Path
 
 
-def update_manifest(original):
+def update_manifest(original, with_account=True):
     package = json.loads(original)
     contributions = package["contributes"]
     commands = {item["command"]: item for item in contributions["commands"]}
@@ -25,6 +25,8 @@ def update_manifest(original):
     })
     contributions["views"][container] = [{"id": view, "name": "チャット一覧"}]
     actions = [("new", "新しいチャットをタブで開く", "plus"), ("refresh", "一覧を更新", "refresh")]
+    if with_account:
+        actions.insert(0, ("account", "アカウントを確認・切り替え・ログイン・ログアウト", "account"))
     for order, (name, title, icon) in enumerate(actions):
         command = f"{view}.{name}"
         contributions["commands"].append({
@@ -33,9 +35,10 @@ def update_manifest(original):
         contributions["menus"].setdefault("view/title", []).append({
             "command": command, "when": f"view == {view}", "group": f"navigation@{order + 1}"
         })
-        contributions["menus"].setdefault("commandPalette", []).append({
-            "command": command, "when": "false"
-        })
+        if name != "account":
+            contributions["menus"].setdefault("commandPalette", []).append({
+                "command": command, "when": "false"
+            })
     return (json.dumps(package, ensure_ascii=False, indent="\t") + "\n").encode()
 
 
@@ -178,6 +181,8 @@ def main():
         known = (originals[path], patched[path])
         if path == host:
             known += (previous_host, tabs_host, monitored, fast)
+        else:
+            known += (update_manifest(originals[manifest], with_account=False),)
         if path.read_bytes() not in known:
             raise RuntimeError(f"別の変更を検出しました {path}")
     for path in (host, module):
@@ -187,7 +192,8 @@ def main():
     import hashlib
     if module.exists() and module.read_bytes() != patched[module]:
         digest = hashlib.sha256(module.read_bytes().replace(b"\r\n",b"\n")).hexdigest()
-        if digest not in ("02bce873af36ca59892dd104effd68d3625c17b7d8bc8c71ca5c620143d0b493", "2e604b6a76c25eb38e1b7ea49003999877e479c8d7e5a3be1cb37d6c75111214"):
+        if digest not in ("02bce873af36ca59892dd104effd68d3625c17b7d8bc8c71ca5c620143d0b493", "2e604b6a76c25eb38e1b7ea49003999877e479c8d7e5a3be1cb37d6c75111214",
+                          "853162437df38f5c7fd971072f19d5c5c1c1d7c0a2455eb9da27752c7b9ef5c6"):
             raise RuntimeError("別の履歴修正があるため処理を止めました")
     ui = compact.prepare(root, backup.parent / "compact-ui" / root.name, args.restore)
     patched.update(ui)

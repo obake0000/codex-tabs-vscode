@@ -31,6 +31,7 @@ function chatItem(vscode, thread) {
 }
 
 module.exports = function registerChatList(vscode, subscriptions, server, conversationUri) {
+    const accounts = module.exports.registerAccount(vscode, subscriptions, server);
     const changed = new vscode.EventEmitter();
     let items = [];
     let pages = 1;
@@ -100,13 +101,13 @@ module.exports = function registerChatList(vscode, subscriptions, server, conver
         vscode.commands.registerCommand("chatgpt.history.new", () =>
             vscode.commands.executeCommand("chatgpt.newCodexPanel")),
         vscode.commands.registerCommand(openCommand, openChat),
-        vscode.commands.registerCommand(refreshCommand, refresh),
+        vscode.commands.registerCommand(refreshCommand, () => Promise.all([refresh(), accounts.refresh()])),
         vscode.commands.registerCommand(moreCommand, () => {
             pages++;
             return refresh();
         }),
         view.onDidChangeVisibility(({ visible }) => {
-            if (visible) void refresh();
+            if (visible) { void refresh(); void accounts.refresh(); }
             else { clearTimeout(timer); revision++; }
         }),
         server.registerInternalNotificationHandler(({ method }) => {
@@ -167,4 +168,228 @@ module.exports.bindTitle = function(panel, id, server, lookup, alive) {
     panelStates.set(panel,{id,dispose});
     void read();
     retry(1600);
+};
+
+// This is the same connection as the official editor. No credential files,
+// secondary CLI profiles, cached email addresses or extension access tokens.
+module.exports.registerAccount = function registerAccount(vscode, subscriptions, server) {
+    const command = "chatgpt.history.account";
+    const ui = vscode.window;
+    const bar = ui.createStatusBarItem(command, vscode.StatusBarAlignment.Left, 86);
+    bar.name = "Codex のアカウント";
+    bar.command = command;
+    const active = new Set();
+    let revision = 0, closed = false, choosing = false, waiting = null, expiry;
+    const plain = value => cleanTitle(value).replace(/\$\(/g,"＄(").slice(0,250);
+    function short(value) {
+        const [name, domain] = plain(value).split("@");
+        if (!name || !domain) return "ログイン中";
+        return name.slice(0,Math.min(3, Math.max(1,name.length-1))) + "…" +
+            (name.length>5 ? name.slice(-2) : "") + "@" + domain.slice(0,12);
+    }
+    const modes = { apiKey:"API キー", amazonBedrock:"Amazon Bedrock", gcp:"Google Cloud" };
+    function describe(a) {
+        if (!a) return "未ログイン";
+        if (a.type !== "chatgpt") return modes[a.type] || "メール不明";
+        return [plain(a.email) || "メール不明", plain(a.workspaceName), plain(a.planType)]
+            .filter(Boolean).join("  /  ");
+    }
+    function render(label) {
+        bar.text = "$(account) Codex " + label;
+        bar.tooltip = "Codex 拡張のアカウントを確認・切り替え・ログイン・ログアウト";
+        bar.show();
+    }
+    async function call(method, params) {
+        let timer;
+        try {
+            const r = await Promise.race([server.request(method, params), new Promise((_,reject) => {
+                timer = setTimeout(() => reject(new Error("timeout")), 15000);
+            })]);
+            if (!r || r.error || !Object.hasOwn(r, "result")) throw new Error("request failed");
+            return r.result;
+        } finally { clearTimeout(timer); }
+    }
+    async function read() {
+        const r = await call("account/read", {refreshToken:false});
+        if (!r || !Object.hasOwn(r, "account") ||
+            (r.account !== null && !r.account?.type)) throw new Error("account unavailable");
+        return r;
+    }
+    async function refresh() {
+        const seq = ++revision;
+        try {
+            const r = await read();
+            if (closed || seq !== revision) return;
+            const a = r.account;
+            render(waiting ? "認証待ち" : a?.type === "chatgpt" ? short(a.email) : describe(a));
+            return r;
+        } catch {
+            if (!closed && seq === revision) render("確認できません");
+        }
+    }
+    async function sessions() {
+        try {
+            const r = await call("accountSession/list", {refreshWorkspaceMetadata:false});
+            if (Array.isArray(r?.sessions)) return r;
+        } catch { /* Listing is optional on older connections. */ }
+    }
+    function choices(data) {
+        const result = [];
+        for (const s of data?.sessions || []) {
+            if (!s.sessionId || !Array.isArray(s.workspaces)) continue;
+            const current = data.activeSessionId ? data.activeSessionId === s.sessionId : s.isActive;
+            for (const w of s.workspaces) {
+                if (!w.accountId || (current && (!s.selectedWorkspaceAccountId ||
+                    w.accountId === s.selectedWorkspaceAccountId))) continue;
+                const who = plain(s.email) || plain(s.displayName);
+                if (!who) continue;
+                const workspace = plain(w.name) || (w.kind === "personal" ? "個人用" : "ワークスペース");
+                result.push({label:"$(arrow-swap) " + who, description:workspace+" に切り替え",
+                    who, workspace, kind:"switch", sessionId:s.sessionId, accountId:w.accountId});
+            }
+        }
+        return result;
+    }
+    function stopWaiting() {
+        clearTimeout(expiry);
+        waiting = null;
+    }
+    async function browser(login) {
+        const id = login?.loginId;
+        if (!id) throw new Error("missing login");
+        waiting = id;
+        try {
+            const url = new URL(login.authUrl);
+            if (url.origin !== "https://auth.openai.com" || url.username || url.password ||
+                url.protocol !== "https:") throw new Error("untrusted login host");
+            if (!await vscode.env.openExternal(vscode.Uri.parse(url.href,true))) throw new Error("open failed");
+        } catch {
+            if (waiting === id) {
+                stopWaiting();
+                await call("account/login/cancel",{loginId:id}).catch(()=>{});
+            }
+            throw new Error("login unavailable");
+        }
+        if (waiting !== id || closed) return;
+        render("認証待ち");
+        expiry = setTimeout(() => {
+            if (waiting !== id || closed) return;
+            stopWaiting();
+            void refresh();
+        }, 10*60*1000);
+        void ui.showInformationMessage("ブラウザーでCodexに使うアカウントを選び、ログインしてください。");
+    }
+    function identity(r) {
+        const a = r.account;
+        return JSON.stringify([r.userId,a?.type,a?.email,a?.workspaceName]);
+    }
+    async function menu() {
+        if (choosing || closed) return;
+        choosing = true;
+        try {
+            const r = await refresh();
+            if (closed) return;
+            const a = r?.account;
+            const list = a?.type === "chatgpt" || a === null ? await sessions() : undefined;
+            const options = [];
+            if (waiting) {
+                options.push({label:"$(close) 今回のログインを中止",kind:"cancel",id:waiting});
+            } else if (r) {
+                options.push(...choices(list));
+                if (!a || a.type === "chatgpt") options.push({
+                    label: a ? "$(sign-in) 別のアカウントでログイン" : "$(sign-in) ChatGPT にログイン",
+                    description:"ブラウザーで本人確認",kind:"login"
+                });
+                if (a) options.push({label:"$(sign-out) ログアウト", kind:"logout"});
+            }
+            options.push({label:"$(refresh) 表示を更新", kind:"refresh"});
+            const pick = await ui.showQuickPick(options, {
+                title:"Codex 拡張  ·  " + (r ? describe(a) : "確認できません"),
+                placeHolder: waiting ? "ブラウザーでの本人確認を待っています" :
+                    "このPCのCodexで使うアカウントを選択", matchOnDescription:true
+            });
+            if (!pick || closed) return;
+            if (pick.kind === "refresh") { await refresh(); return; }
+            if (pick.kind === "cancel") {
+                if (waiting === pick.id) {
+                    await call("account/login/cancel",{loginId:pick.id});
+                    if (waiting === pick.id) stopWaiting();
+                    await refresh();
+                }
+                return;
+            }
+            if (!r || waiting || !["switch","login","logout"].includes(pick.kind)) return;
+            if (active.size) {
+                void ui.showWarningMessage("Codex が作業中です。完了してからアカウントを変更してください。");
+                return;
+            }
+            const action = {switch:"切り替える",login:"ログイン",logout:"ログアウト"}[pick.kind];
+            const question = pick.kind === "switch" ? pick.who+"（"+pick.workspace+"）に切り替えますか？" :
+                pick.kind === "login" ? "ブラウザーでChatGPTにログインしますか？" : "Codexからログアウトしますか？";
+            const ok = await ui.showWarningMessage(question, {modal:true,
+                detail:"現在  "+describe(a)+"\nこのPCで同じ認証を使うCodexの全タブ・別のウィンドウ・CLIにも影響します。作業を保存してから進めてください。履歴はPCに残ります。"
+            },action);
+            if (ok !== action || closed) return;
+            // A second window may have switched while the picker was open.
+            const fresh = await read();
+            const updated = list ? await sessions() : undefined;
+            const stillListed = pick.kind !== "switch" || choices(updated).some(p =>
+                p.sessionId === pick.sessionId && p.accountId === pick.accountId && p.who === pick.who &&
+                p.workspace === pick.workspace);
+            if (closed || active.size || identity(fresh) !== identity(r) || !stillListed ||
+                (list && (!updated || list.activeSessionId !== updated.activeSessionId))) {
+                await refresh();
+                void ui.showWarningMessage("作業状況かアカウントが変わりました。もう一度選び直してください。");
+                return;
+            }
+            if (pick.kind === "login") {
+                await browser(await call("account/login/start",{type:"chatgpt"}));
+                return;
+            }
+            if (pick.kind === "logout") {
+                await call("account/logout",undefined);
+                const after = await refresh();
+                if (!after || after.account) void ui.showWarningMessage("ログアウト後の状態を確認してください。");
+                else void ui.showInformationMessage("Codexからログアウトしました。");
+                return;
+            }
+            const switched = await call("accountSession/switch",{
+                sessionId:pick.sessionId,accountId:pick.accountId,allowBrowserLogin:true
+            });
+            if (switched?.loginId) { await browser(switched); return; }
+            const after = await refresh();
+            const selected = await sessions();
+            if (after?.account?.type === "chatgpt" && selected?.activeSessionId === pick.sessionId &&
+                selected.sessions.some(s => s.sessionId === pick.sessionId &&
+                    s.selectedWorkspaceAccountId === pick.accountId &&
+                    (!s.email || !after.account.email || s.email === after.account.email))) {
+                void ui.showInformationMessage("Codexのアカウントを切り替えました。");
+            } else void ui.showWarningMessage("切り替え先を確認できません。人物アイコンから表示を更新してください。");
+        } catch {
+            await refresh();
+            void ui.showErrorMessage("Codexの操作を確認できませんでした。人物アイコンから現在の状態をご確認ください。");
+        } finally { choosing = false; }
+    }
+    subscriptions.push(bar, vscode.commands.registerCommand(command,menu),
+        server.registerInternalNotificationHandler(({method,params}) => {
+            if (closed) return;
+            const id = params?.threadId;
+            if (id && (method === "turn/started" ||
+                (method === "thread/status/changed" && params.status?.type === "active"))) active.add(id);
+            if (id && (method === "turn/completed" || method === "thread/closed" ||
+                (method === "thread/status/changed" && params.status?.type !== "active"))) active.delete(id);
+            if (method === "account/login/completed" && waiting && params?.loginId === waiting) {
+                stopWaiting();
+                if (!params.success) void ui.showWarningMessage("ログインが完了しませんでした。");
+            }
+            if (method === "account/updated" || method === "account/login/completed") void refresh();
+        }),
+        {dispose(){ closed = true; revision++; stopWaiting(); active.clear(); }}
+    );
+    if (ui.onDidChangeWindowState) subscriptions.push(ui.onDidChangeWindowState(e => {
+        if (e.focused) void refresh();
+    }));
+    render("確認中…");
+    void refresh();
+    return {refresh,menu};
 };
