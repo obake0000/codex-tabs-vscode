@@ -7,7 +7,7 @@ import subprocess
 from pathlib import Path
 
 
-def update_manifest(original, with_account=True, settings=True):
+def update_manifest(original, with_account=True, settings=True, queue_version=True):
     package = json.loads(original)
     contributions = package["contributes"]
     commands = {item["command"]: item for item in contributions["commands"]}
@@ -26,7 +26,7 @@ def update_manifest(original, with_account=True, settings=True):
     contributions["views"][container] = [{"id": view, "name": "チャット一覧"}]
     if settings and with_account:
         contributions["views"][container] = [
-            {"id":"chatgpt.accountSettings","name":"Codex のアカウント設定",
+            {"id":"chatgpt.accountSettings","name":"Codex のアカウント設定" + (" v1.5.0" if queue_version else ""),
              "type":"webview","initialSize":2,"visibility":"visible"},
             {"id":view,"name":"チャット一覧","initialSize":5}
         ]
@@ -156,6 +156,79 @@ def title_tracking(host, prompts=True):
     return source.replace(anchor,anchor.split("{")[0]+"{"+handler+anchor.split("{",1)[1]).encode()
 
 
+def queue_host(host):
+    """Recheck native admission, never submit from a timer or take another writer's lock."""
+    source = host.decode()
+    def change(old, new):
+        nonlocal source
+        if source.count(old) != 1:
+            raise RuntimeError("キューの構成が変わりました。変更を中止します")
+        source = source.replace(old, new)
+
+    methods = """
+    tabsWakeups=new Map;
+    tabsCancelWake(thread){
+      const entry=this.tabsWakeups.get(thread);
+      if(entry)clearTimeout(entry.timer);
+      this.tabsWakeups.delete(thread);
+    }
+    tabsRecheck(thread,row=this.#v(thread)){
+      if(this.disposed||!row?.id||row.pausedReason!=null||
+         row.preparation!=null||row.submission!=null&&row.submission.status!=="queued")return false;
+      let entry=this.tabsWakeups.get(thread);
+      if(entry?.id!==row.id){
+        this.tabsCancelWake(thread);
+        entry={id:row.id,count:0,timer:null};
+        this.tabsWakeups.set(thread,entry);
+      }
+      if(entry.timer!=null)return true;
+      const delays=[350,1200,3500,9000,20000];
+      if(entry.count>=delays.length)return false;
+      entry.timer=setTimeout(()=>{
+        if(this.tabsWakeups.get(thread)!==entry)return;
+        entry.timer=null;
+        const next=this.#v(thread);
+        if(this.disposed||!next||next.id!==entry.id||next.pausedReason!=null||
+           next.preparation!=null||next.submission!=null&&next.submission.status!=="queued"){
+          this.tabsCancelWake(thread);return;
+        }
+        this.#l(thread);
+        if(entry.count<delays.length)this.tabsRecheck(thread,next);
+      },delays[entry.count++]);
+      entry.timer.unref?.();
+      return true;
+    }
+    """
+    change('automaticTurnDeferrals=new Map;preparedSends=',methods+'automaticTurnDeferrals=new Map;preparedSends=')
+    change('this.receiptChecks.clear(),this.checkSendingReceipt.clear()',
+           'this.receiptChecks.clear();'
+           'for(const thread of this.tabsWakeups.keys())this.tabsCancelWake(thread);this.checkSendingReceipt.clear()')
+    change('this.checkSendingReceipt.get(n)?.(),this.#l(n))',
+           'this.checkSendingReceipt.get(n)?.(),this.#l(n),o==="completed"&&this.tabsRecheck(n))')
+    change('let o=this.#v(r);if(o?.submission?.status==="outcome-unknown"',
+           'let o=this.#v(r);if(this.tabsWakeups.has(r)&&this.tabsWakeups.get(r).id!==o?.id)this.tabsCancelWake(r);'
+           'if(o?.submission?.status==="outcome-unknown"')
+    # A busy writer during preparation has not received this instruction.
+    # Keep the original failure handling after any dispatch or after exhausting retries.
+    change('if(!c&&d&&i!=null)try{m.onError?.(r,i,I)}',
+           'if(o==null&&!c&&!d&&i!=null&&i.submission==null&&'
+           '/already has (?:an active|a live local) writer/i.test(String(I?.message))&&'
+           'this.tabsRecheck(r,i))return;'
+           'if(!c&&d&&i!=null)try{m.onError?.(r,i,I)}')
+    change('if(l=typeof I=="boolean"?I:await I,!l||!g()',
+           'if(l=typeof I=="boolean"?I:await I,!l&&o==null&&this.tabsRecheck(r,i),!l||!g()')
+    change('if(u=await n.acquireSendLock(r,i.id),u==null||!g())return;',
+           'if(u=await n.acquireSendLock(r,i.id),u==null||!g()){if(u==null&&o==null)this.tabsRecheck(r,i);return;}')
+    # A concurrent refresh can put the original row back after beginEdit removed it.
+    # Only replace the row referenced by this edit. Identical independent prompts survive.
+    change('let i=r.filter(u=>u.id!==n.id),s=i.findIndex(u=>u.id===o.nextMessageId)',
+           'const prior=r.find(u=>u.id===o.messageId);'
+           'if(prior&&(prior.pausedReason!=null||prior.preparation!=null||prior.submission!=null&&prior.submission.status!=="queued"))'
+           'throw new Error("編集元の状態が変わりました。順番待ちを確認してください。");'
+           'let i=r.filter(u=>u.id!==n.id&&u.id!==o.messageId),s=i.findIndex(u=>u.id===o.nextMessageId)')
+    return source.encode()
+
+
 def replace_file(path, data):
     temp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
     try:
@@ -198,15 +271,15 @@ def main():
     patched = {
         panel: Path(__file__).with_name(panel.name).read_bytes(),
         module: Path(__file__).with_name(module.name).read_bytes(),
-        host: title_tracking(fast),
+        host: queue_host(title_tracking(fast)),
         manifest: update_manifest(originals[manifest]),
     }
     for path in (host, manifest):
         known = (originals[path], patched[path])
         if path == host:
-            known += (previous_host, tabs_host, monitored, fast, title_tracking(fast, prompts=False))
+            known += (previous_host, tabs_host, monitored, fast, title_tracking(fast), title_tracking(fast, prompts=False))
         else:
-            known += (update_manifest(originals[manifest], with_account=False),
+            known += (update_manifest(originals[manifest], queue_version=False), update_manifest(originals[manifest], with_account=False),
                       update_manifest(originals[manifest], settings=False))
         if path.read_bytes() not in known:
             raise RuntimeError(f"別の変更を検出しました {path}")

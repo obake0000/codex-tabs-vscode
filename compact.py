@@ -8,6 +8,7 @@ import subprocess
 from install import replace_file
 
 FILES = {
+    "assets/async/405566.0c7afa2c71.js": "3C34BEB0C9BA1D1824017FB3FF486613403F3C62B0D1D9FC8E021F805E3AE9EB",
     "assets/async/639387.b117cce47e.js": "8E1A639FBC6F9D70E1C351BA46183C0AB28832DA7830EE7D68AF990F5DBA9B30",
     "index.html": "BC525C37762FE41F7B995F5F762359B1E5F648ABF2D0869B9FA73592B32142BB",
     "assets/async/307804.d142693aa4.js": "41592A381BE7BF4EAC8FA000B4FEC31F6EA50363AE11787414449CDEC2A8F247",
@@ -84,6 +85,25 @@ def title_bridge(source, second):
 
 def render(relative, original, legacy=False, v110=False):
     source = original.decode()
+    if Path(relative).name.startswith("405566."):
+        if legacy or v110:
+            return original
+        # A cached handler can predate beginEdit. Resolve the same edit at commit,
+        # even if saving overlaps a turn-completed render or a second Enter.
+        source = "const tabsSavingEdits=new WeakSet();\n" + source
+        source = once(source, 'handleEditedMessageSubmitted:async(t,n)=>{w?.retainSubmittedFiles(t)',
+                      'handleEditedMessageSubmitted:async(t,n,pos)=>{const w=e.get(ma);'
+                      'if(!pos||w?.position!==pos)return;w.retainSubmittedFiles(t)')
+        source = once(source, 'ti()?()=>l(em):void 0)),tV=', 'ti()?()=>l(em):void 0,I)),tV=')
+        source = once(source, 'let el={stack:[],error:void 0,hasError:!1};try{let o,ec,eu,em,ep,eh=',
+                      'if(I!=null){if(e.get(ma)?.position!==I||tabsSavingEdits.has(I))return;tabsSavingEdits.add(I)}'
+                      'let el={stack:[],error:void 0,hasError:!1};try{let o,ec,eu,em,ep,eh=')
+        source = once(source, 'finally{(0,eV._)(el)}}({scope:l,autoReviewDefault:',
+                      'finally{if(I!=null)tabsSavingEdits.delete(I);(0,eV._)(el)}}({scope:l,autoReviewDefault:')
+        source = once(source, 'tY=async()=>{R(),G?.(!0);',
+                      'tY=async()=>{if(I!=null&&e.get(ma)?.position!==I)throw new DOMException("Edit changed","AbortError");R(),G?.(!0);')
+        subprocess.run(["node","--input-type=module","--check"],input=source.encode(),check=True)
+        return source.encode()
     if Path(relative).name.startswith("639387."):
         if legacy or v110:
             return original
