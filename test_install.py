@@ -93,7 +93,7 @@ def verify(root):
                 assert "デンジャラス（フルアクセス）" in path.read_text(encoding="utf8")
                 assert "data-tabs-keys" in path.read_text(encoding="utf8")
         verify_timer(expected)
-        assert expected.count(b'codexTabs=') == 2
+        assert expected.count(b'codexTabs=') == 3 and b'codex-tabs-draft' in expected
         assert b'createNewPanel()' in expected
         assert json.loads(package.read_bytes())['contributes']['menus']['editor/title'][0]['command']=='chatgpt.newCodexPanel'
         host.write_bytes(install.update_host(src))

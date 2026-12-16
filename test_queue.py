@@ -4,18 +4,24 @@ sys.path.insert(0,str(P(__file__).resolve().parent))
 import install,compact
 o=P(sys.argv[1])  # 未変更の公式拡張のフォルダー
 raw=(o/'out/extension.js').read_bytes()
+latest='26.1212.42035' in o.name
 def test(new):
  h=(install.queue_host(raw) if new else raw).decode()
- code=h[h.index('class extends me{constructor(r){super();this.options=r;this.submission=_Xe'):h.index(';function zfr(')]
+ if latest:
+  start=h.index("class extends ve{constructor(r){super();this.options=r;this.submission=Tnt")
+  code=h[start:h.index(';function vwr(',start)]
+ else:code=h[h.index('class extends me{constructor(r){super();this.options=r;this.submission=_Xe'):h.index(';function zfr(')]
  # Expose the actual bundled queue insertion method in this isolated fixture only.
  code=code[:-1]+' slot(...args){return this.#i(...args)}}'
- u=next((o/'webview/assets/async').glob('405566.*.js'))
- s=(compact.render(u.name,u.read_bytes()) if new else u.read_bytes()).decode()
+ u=next((o/'webview/assets/async').glob('933384.*.js' if latest else '405566.*.js'))
+ s=(compact.render("assets/async/"+u.name,u.read_bytes()) if new else u.read_bytes()).decode()
  callback='async'+s.split('handleEditedMessageSubmitted:async',1)[1].split(',handleSendNowMessage:',1)[0]
  entry=''
- if new:entry=s[s.index('if(I!=null){if(e.get(ma)?.position!==I'):s.index('let el={stack:[],error:void 0,hasError:!1};try{let o,ec,eu,em,ep,eh=')]
+ if latest and new:entry=s[s.index('if(I!=null){if(e.get(mC)?.position!==I'):s.index('let es={stack:[],error:void 0,hasError:!1};try{let o,ed,ec,eu,em,ep=')]
+ elif new:entry=s[s.index('if(I!=null){if(e.get(ma)?.position!==I'):s.index('let el={stack:[],error:void 0,hasError:!1};try{let o,ec,eu,em,ep,eh=')]
  testcode=r"""
 const assert=require('node:assert/strict'),me=class{},_Xe=()=>({}),Yc=[],go={default:require('node:util').isDeepStrictEqual},uO=()=>false,Ya=class{},ci=class{},wr=class{},mr=class{};
+const aN=uO,yd=Yc,ve=me,Tnt=_Xe,bo=go,cl=ci,gi=wr,Ir=Ya,Fr=mr;
 const jobs=new Map(),setTimeout=(fn,ms)=>{jobs.set(fn,ms);return fn},clearTimeout=fn=>jobs.delete(fn);
 async function flush(){for(let i=0;i<5;i++)await new Promise(r=>setImmediate(r))}
 async function pass(){const j=[...jobs.keys()];for(const f of j)if(jobs.delete(f))f();await flush()}
@@ -38,7 +44,7 @@ async function fixture(){
  f.complete();await flush();f.set({ready:true});await pass();assert.equal(f.sent.length,newer?1:0);
  console.log(newer?'fixed':'baseline','edit rows',result.length,'late-ready sent',f.sent.length);f.m.dispose();
  let cleared=0,cur,w=null,ma={},e={get:()=>cur,resolve:()=>({set:value=>cur=value})},nW={cu:()=>cleared++};
- const commit=CALLBACK;
+ const mC=ma,oi={c:()=>cleared++};const commit=CALLBACK;
  cur={position:pos,retainSubmittedFiles(){},clearAndRestoreDraft(cb){cb()}};
  await commit({},()=>{},pos);assert.equal(cleared,newer?1:0);
  console.log('edit finished after stale render',cleared);

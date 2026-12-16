@@ -1,4 +1,4 @@
-"""26.1209.32027 用の表示差分。承認、送信、読み出しの処理は公式版を使う。"""
+"""26.1212.42035 / 26.1209.32027 用の表示差分。承認、送信、読み出しの処理は公式版を使う。"""
 from hashlib import sha256
 from pathlib import Path
 import argparse
@@ -8,6 +8,7 @@ import subprocess
 from install import replace_file
 
 FILES = {
+    "assets/async/545142.39c740fd11.js": "E269AB7714821767DCD851F58133978A4C19D094B29DCCFDDFDE71627A0BD2EE",
     "assets/async/405566.0c7afa2c71.js": "3C34BEB0C9BA1D1824017FB3FF486613403F3C62B0D1D9FC8E021F805E3AE9EB",
     "assets/async/639387.b117cce47e.js": "8E1A639FBC6F9D70E1C351BA46183C0AB28832DA7830EE7D68AF990F5DBA9B30",
     "index.html": "BC525C37762FE41F7B995F5F762359B1E5F648ABF2D0869B9FA73592B32142BB",
@@ -17,13 +18,24 @@ FILES = {
 }
 
 
+LATEST = {
+    "assets/async/341294.845c2e1f22.js": "ECD9D6522138B28D5BA66B8F0957C614EF593A9C24FE6DAACC3CEC1274C8F7DB",
+    "assets/async/933384.bc164342c1.js": "11839FE63C44C90FEC300471DD7DF2FAC022DBCD9C62AB37E5F873DB8E7DA947",
+    "assets/async/953752.29c777b977.js": "4F8D2E379200EDCEAC8EA8E2623758184B1DFA2A1397EB6CF26A756F86580313",
+    "assets/async/307804.b6c686c54e.js": "0106E646CFF200BB5C056877542436CA292CF55656ACA72DE831C9E5AB703676",
+    "assets/async/420138.f54f78493a.js": "ACCDEF7316690E27584B9FA5828A1CD67ABDB9BD78CFF0D49C121179678DA2E9",
+    "assets/async/825400.cff447cf50.js": "8B9FF70C4C21CD27D231B39CCDC5200A1C75265971697148C014754989B40039",
+    "index.html": "4CD9ED125D03055CA76A28E96DF8C3095521D76A0AE62121B509A126EEEDC8CB"
+}
+
+
 def once(source, old, new):
     if source.count(old) != 1:
         raise ValueError(f"表示部品の構成が変わりました {old[:60]}")
     return source.replace(old, new)
 
 
-def permissions(source, second):
+def permissions(source, second, current=False):
     # Bind the badge to the same resolved selection as the native warning icon.
     # Never infer permissions from config.toml or localized DOM text.
     mode = "J" if second else "Q"
@@ -31,9 +43,14 @@ def permissions(source, second):
     native = '"data-composer-navigation-target":"permissions"'
     state = f'null=={override}&&!T&&{mode}?.kind==="agent-mode"?{mode}.agentMode:void 0'
     trigger = '"aria-label":ef,' + native
+    if current:
+        mode, override, loading, label = ("G","q","V","ed") if second else ("H","W","R","ec")
+        trigger = f'"aria-label":{label},' + native
+        state = f'null=={override}&&!{loading}&&{mode}?.kind==="agent-mode"?{mode}.agentMode:void 0'
     source = once(source, trigger, trigger + ',"data-mae-mode":' + state)
     if second:
-        source = once(source, native + ',color:', native + ',"data-mae-mode":!e0&&null==eQ?eZ:void 0,color:')
+        selected = "!e$&&null==eY?eZ" if current else "!e0&&null==eQ?eZ"
+        source = once(source, native + ',color:', native + ',"data-mae-mode":'+selected+':void 0,color:')
     labels = {
         "title": ("How should Codex actions be approved?", "実行前の確認"),
         "trigger.tooltip": ("Change permissions", "実行権限を変更"),
@@ -52,6 +69,8 @@ def permissions(source, second):
     # Preserve the native warning, confirmation, disabled state, and menu callbacks.
     option = ('(0,i.jsx)(f.A,{id:"composer.permissionsDropdown.fullAccess.optionLabel",'
               'defaultMessage:"Full access",description:"Dropdown option for the full access permissions mode"})')
+    if current:
+        option = option.replace("f.A", "m.A" if second else "u.A")
     return once(source, option, '"デンジャラス（フルアクセス）"')
 
 
@@ -67,7 +86,7 @@ def activity(source):
     return source + '\n' + Path(__file__).with_name("shell.js").read_text(encoding="utf8")
 
 
-def title_bridge(source, second):
+def title_bridge(source, second, current=False):
     # Report only the committed local composer ID through the existing VS Code API.
     def hook(text, module, component, react):
         header = module + '(e,s,o){'
@@ -76,7 +95,16 @@ def title_bridge(source, second):
                   'if(typeof id==="string"&&(e.hostId==null||e.hostId==="local"))'
                   'tabsApi().postMessage({type:"codex-tabs-active-id",id})},[e.conversationId,e.hostId]);')
         marker = "function " + component + "(e){let "
+        if current:
+            start=text.index(header)
+            end = text.find("},M3Cr(e,s,o){", start) if module == "r0sx" and second else len(text)
+            if end < start:
+                raise RuntimeError("見出しの部品が変わりました")
+            return text[:start]+once(text[start:end],marker,"function "+component+"(e){"+effect+"let ")+text[end:]
         return once(text, marker, "function "+component+"(e){"+effect+"let ")
+    if current:
+        source = hook(source, "r0sx", "$" if second else "K", "p" if second else "m")
+        return hook(source, "M3Cr","K","d") if second else source
     source = hook(source, "r0sx", "ee", "m" if second else "u")
     if second:
         source = hook(source, "M3Cr", "$", "n")
@@ -85,6 +113,34 @@ def title_bridge(source, second):
 
 def render(relative, original, legacy=False, v110=False):
     source = original.decode()
+    current = relative in LATEST and sha256(original).hexdigest().upper() == LATEST[relative]
+    if Path(relative).name.startswith(("341294.", "545142.")):
+        # ComposerScope.h is used for prompt drafts AND retained documents.
+        # Keep the original route, thread identity, sidebar and existing chats intact.
+        marker = 'case"panel":return' + (' i.w' if current else '(0,i.w9)') + '({entrypoint:e.entrypoint});'
+        start = source.index("function h(e){switch(e.kind)", source.index("Sd8U(e,t,n){"))
+        end = source.index('case"pull-request-review"',start)
+        if end-start>650:
+            raise RuntimeError("下書き保存先の構成が変わりました")
+        key = '''case"panel":{const id=document.querySelector('meta[name="codex-tabs-draft"]')?.content;'''
+        key += 'return id?"codex-tabs:"+id:'+marker.split("return")[1].strip()+'}'
+        source = source[:start]+once(source[start:end],marker,key)+source[end:]
+        subprocess.run(["node","--input-type=module","--check"],input=source.encode(),check=True)
+        return source.encode()
+    if relative.startswith("assets/async/933384."):
+        source = "const tabsSavingEdits=new WeakSet();\n" + source
+        source = once(source, 'handleEditedMessageSubmitted:async(t,n)=>{w?.retainSubmittedFiles(t)',
+                      'handleEditedMessageSubmitted:async(t,n,pos)=>{const w=e.get(mC);'
+                      'if(!pos||w?.position!==pos)return;w.retainSubmittedFiles(t)')
+        source = once(source, 'ta()?()=>l(eu):void 0)),tX=', 'ta()?()=>l(eu):void 0,I)),tX=')
+        anchor='let es={stack:[],error:void 0,hasError:!1};try{let o,ed,ec,eu,em,ep='
+        source=once(source,anchor,'if(I!=null){if(e.get(mC)?.position!==I||tabsSavingEdits.has(I))return;tabsSavingEdits.add(I)}'+anchor)
+        source=once(source,'finally{th._(es)}}({scope:l,autoReviewDefault:',
+                    'finally{if(I!=null)tabsSavingEdits.delete(I);th._(es)}}({scope:l,autoReviewDefault:')
+        source=once(source,'t2=async()=>{P(),G?.(!0);',
+                    't2=async()=>{if(I!=null&&e.get(mC)?.position!==I)throw new DOMException("Edit changed","AbortError");P(),G?.(!0);')
+        subprocess.run(["node","--input-type=module","--check"],input=source.encode(),check=True)
+        return source.encode()
     if Path(relative).name.startswith("405566."):
         if legacy or v110:
             return original
@@ -104,14 +160,14 @@ def render(relative, original, legacy=False, v110=False):
                       'tY=async()=>{if(I!=null&&e.get(ma)?.position!==I)throw new DOMException("Edit changed","AbortError");R(),G?.(!0);')
         subprocess.run(["node","--input-type=module","--check"],input=source.encode(),check=True)
         return source.encode()
-    if Path(relative).name.startswith("639387."):
+    if Path(relative).name.startswith(("639387.", "953752.")):
         if legacy or v110:
             return original
         header = 'EBUo(e,t,n){n.d(t,{A:()=>tv});'
         source = once(source, header, header+'const tabsPromptApi=()=>n("QxyQ").F;')
-        marker = 'let tG=n,tH=(0,P.a$)();'
+        marker = 'let tW=n,tH=U.a();' if current else 'let tG=n,tH=(0,P.a$)();'
         source = once(source, marker, marker+
-            '(0,d.useEffect)(()=>tabsPromptHistory(tH,tk,tabsPromptApi),[tH,tk,tH.view]);')
+            '(0,d.useEffect)(()=>tabsPromptHistory(tH,tk,tabsPromptApi),[tH,tk,tH.view]);'.replace('tk','tR' if current else 'tk'))
         source += '\n;' + Path(__file__).with_name("prompt-history.js").read_text(encoding="utf-8")
         subprocess.run(["node","--input-type=module","--check"],input=source.encode(),check=True)
         return source.encode()
@@ -120,23 +176,29 @@ def render(relative, original, legacy=False, v110=False):
         source = once(source, "</head>", '<style id="mae-compact">\n' + css + '\n</style></head>')
     else:
         name = Path(relative).name
-        source = activity(source) if name.startswith("199201.") else permissions(source, name.startswith("420138."))
-        if not legacy and not v110 and not name.startswith("199201."):
-            source = title_bridge(source, name.startswith("420138."))
+        if name.startswith("825400."):
+            source = once(source,'v.i(z,t,"details"===G,K?', 'v.i(z,t,"details"===G||(!O&&Y&&L&&null==V),K?')
+            source = once(source,'let ef=g,eh=!E&&','let ef=O?g:(0,a.jsx)("span",{className:"min-w-0 truncate mae-exec","data-shell":maeShell(_.cmd),"data-state":Z?"stopped":Y?"running":V===0?"ok":V!=null?"error":"idle",children:g}),eh=!E&&')
+            source = once(source, '"content-oxuumP","text-text/60', '"content-oxuumP mae-thought","text-text/60')
+            source += "\n" + Path(__file__).with_name("shell.js").read_text(encoding="utf8")
+        else:
+            source = activity(source) if name.startswith("199201.") else permissions(source, name.startswith("420138."),current)
+        if not legacy and not v110 and not name.startswith(("199201.","825400.")):
+            source = title_bridge(source, name.startswith("420138."),current)
         subprocess.run(["node", "--input-type=module", "--check"], input=source.encode(), check=True)
     if not legacy:
         if relative == "index.html":
             # Load the two small composer modules while the application shell starts.
-            links = "".join(f'<link rel="modulepreload" href="./{f}">' for f in FILES if f.startswith(("assets/async/307804.", "assets/async/420138.")))
+            links = "".join(f'<link rel="modulepreload" href="./{f}">' for f in (LATEST if current else FILES) if f.startswith(("assets/async/307804.", "assets/async/420138.")))
             source = once(source, "</head>", links + "</head>")
-        elif not name.startswith("199201."):
+        elif not name.startswith(("199201.","825400.")):
             source += "\n;" + Path(__file__).with_name("feedback.js").read_text(encoding="utf8")
     return source.encode()
 
 
 def prepare(root, backup, restore=False):
     targets = {}
-    for relative, digest in FILES.items():
+    for relative, digest in (LATEST if "26.1212." in root.name else FILES).items():
         path = root / "webview" / relative
         copy = backup / "webview" / relative
         live = path.read_bytes()
@@ -159,12 +221,12 @@ if __name__ == "__main__":
     base = Path.home() / ".vscode/extensions"
     records = json.loads((base / "extensions.json").read_bytes())
     record, = (r for r in records if r["identifier"]["id"] == "openai.chatgpt")
-    if record["relativeLocation"] != "openai.chatgpt-26.1209.32027-win32-x64":
+    if record["relativeLocation"] not in ("openai.chatgpt-26.1209.32027-win32-x64","openai.chatgpt-26.1212.42035-win32-x64"):
         raise RuntimeError("未検証の拡張バージョンです")
     root = base / record["relativeLocation"]
     backup = Path(os.environ["LOCALAPPDATA"]) / "CodexTabs" / "compact-ui" / root.name
     restore = parser.parse_args().restore
-    before = {root/"webview"/name:(root/"webview"/name).read_bytes() for name in FILES}
+    before = {root/"webview"/name:(root/"webview"/name).read_bytes() for name in (LATEST if "26.1212." in root.name else FILES)}
     targets = prepare(root, backup, restore)
     written = []
     try:

@@ -7,7 +7,7 @@ import subprocess
 from pathlib import Path
 
 
-def update_manifest(original, with_account=True, settings=True, queue_version=True):
+def update_manifest(original, with_account=True, settings=True, queue_version=True, previous=False):
     package = json.loads(original)
     contributions = package["contributes"]
     commands = {item["command"]: item for item in contributions["commands"]}
@@ -26,7 +26,7 @@ def update_manifest(original, with_account=True, settings=True, queue_version=Tr
     contributions["views"][container] = [{"id": view, "name": "チャット一覧"}]
     if settings and with_account:
         contributions["views"][container] = [
-            {"id":"chatgpt.accountSettings","name":"Codex のアカウント設定" + (" v1.5.0" if queue_version else ""),
+            {"id":"chatgpt.accountSettings","name":"Codex のアカウント設定" + ((" v1.5.0" if previous else " v1.6.0") if queue_version else ""),
              "type":"webview","initialSize":2,"visibility":"visible"},
             {"id":view,"name":"チャット一覧","initialSize":5}
         ]
@@ -66,7 +66,7 @@ def update_host(original):
     anchor = r'(\w+)\.push\((\w+)\.commands\.registerCommand\("chatgpt\.openSidebar",\w+\)\)'
     match, = re.finditer(anchor, source)
     subscriptions, api = match.groups()
-    provider, = re.findall(r'registerCustomEditorProvider\(\w+\.customEditorViewType,(\w+),', source)
+    provider, = re.findall(r'registerCustomEditorProvider\(\w+\.customEditorViewType,([\w$]+),', source)
     (uri, _), = re.findall(r'function (\w+)\((\w+)\)\{return \w+\(`/local/\$\{\2\}`\)\}', source)
     if "this.codexMcpConnection=" not in source or "registerInternalNotificationHandler(" not in source:
         raise ValueError("Codex の履歴取得処理が変わったため適用を中止しました")
@@ -133,13 +133,17 @@ def title_tracking(host, prompts=True):
     # Replace the one-time preview lookup with a disposable, per-editor binding.
     start = source.index("await this.initializeWebview(r),i!=null&&(async()=>{")
     end = source.index("}registerOnDidDisposeForWebviewPanel(", start)
-    if "await YKe(this.codexMcpConnection,i)" not in source[start:end]:
+    current = "await qQe(this.codexMcpConnection,i)" in source[start:end]
+    preview = "qQe" if current else "YKe"
+    if "await "+preview+"(this.codexMcpConnection,i)" not in source[start:end]:
         raise RuntimeError("タブ名の取得方法が変わりました")
     register = 'require("./chat-list.js").bindTitle'
     source = source[:start] + (
-        'i!=null&&'+register+'(r,i,this.codexMcpConnection,YKe,()=>this.isPanelAlive(r)),'
+        'i!=null&&'+register+'(r,i,this.codexMcpConnection,'+preview+',()=>this.isPanelAlive(r)),'
         'await this.initializeWebview(r)') + source[end:]
     anchor = "async handleMessage(t,r){if(!unt(r))switch(r.type){"
+    if current:
+        anchor = anchor.replace("unt(", "rlt(")
     if source.count(anchor) != 1:
         raise RuntimeError("メッセージ受信部分が変わりました")
     handler = ('if(r?.type==="codex-tabs-active-id"||'
@@ -147,7 +151,7 @@ def title_tracking(host, prompts=True):
                'const panel=this.findPanelByWebview(t);'
                'if(panel&&this.editorPanels.get(panel)?.isChat)'+register+
                '(panel,r.type==="codex-tabs-active-id"?r.id:r.request.params?.threadId,'
-               'this.codexMcpConnection,YKe,()=>this.isPanelAlive(panel));'
+               'this.codexMcpConnection,'+preview+',()=>this.isPanelAlive(panel));'
                'if(r.type==="codex-tabs-active-id")return;}')
     if prompts:
         handler += ('if(r?.type==="codex-tabs-prompts"){const panel=this.findPanelByWebview(t);'
@@ -159,8 +163,11 @@ def title_tracking(host, prompts=True):
 def queue_host(host):
     """Recheck native admission, never submit from a timer or take another writer's lock."""
     source = host.decode()
+    current = 'let E=n.tryAcquireStartTurn(r);if(l=typeof E=="boolean"' in source
     def change(old, new):
         nonlocal source
+        if current:
+            old, new = (re.sub(r"\bI\b", "E", text) for text in (old, new))
         if source.count(old) != 1:
             raise RuntimeError("キューの構成が変わりました。変更を中止します")
         source = source.replace(old, new)
@@ -229,6 +236,21 @@ def queue_host(host):
     return source.encode()
 
 
+def panel_drafts(host):
+    """Only pass our new-editor UUID to the webview. Never forward arbitrary query text."""
+    source = host.decode()
+    anchor = "pendingMessages:[],initialRoute:o.path}"
+    meta = 'return n?`<meta name="initial-route"'
+    if source.count(anchor) != 1 or source.count(meta) != 1:
+        raise RuntimeError("新規タブの識別方法が変わりました")
+    source = source.replace(anchor,
+        'pendingMessages:[],initialRoute:o.path,tabsDraftId:t.uri.path==="/extension/panel/new"?'
+        '/^codexTabs=([0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12})$/i.exec(t.uri.query)?.[1]:void 0}')
+    return source.replace(meta,
+        'const id=this.editorPanels.get(t)?.tabsDraftId;'
+        'return n?`${id?`<meta name="codex-tabs-draft" content="${id}">`:""}<meta name="initial-route"').encode()
+
+
 def replace_file(path, data):
     temp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
     try:
@@ -246,8 +268,8 @@ def main():
     records = json.loads((base / "extensions.json").read_bytes())
     record, = (entry for entry in records if entry["identifier"]["id"] == "openai.chatgpt")
     root = base / record["relativeLocation"]
-    if root.name != "openai.chatgpt-26.1209.32027-win32-x64":
-        raise RuntimeError("対象は Codex 26.1209.32027 Windows x64 です。変更はありません")
+    if root.name not in ("openai.chatgpt-26.1209.32027-win32-x64", "openai.chatgpt-26.1212.42035-win32-x64") or root.parent != base:
+        raise RuntimeError("対象は Codex 26.1212.42035 / 26.1209.32027 Windows x64 です。変更はありません")
     backup = Path(os.environ["LOCALAPPDATA"]) / "CodexTabs" / root.name
     host = root / "out" / "extension.js"
     manifest = root / "package.json"
@@ -265,21 +287,22 @@ def main():
     tabs_host = independent_tabs(previous_host)
     monitored = visible_timeout(tabs_host)
     spinner = b'async createNewPanel(){'
-    if monitored.count(spinner) != 1 or b'mt.commands.executeCommand("vscode.openWith",t,e.customEditorViewType' not in monitored:
+    api = b"gt" if "26.1212." in root.name else b"mt"
+    if monitored.count(spinner) != 1 or api+b'.commands.executeCommand("vscode.openWith",t,e.customEditorViewType' not in monitored:
         raise RuntimeError("未検証のタブ構成です")
-    fast = monitored.replace(spinner,spinner+'mt.window.setStatusBarMessage("$(loading~spin) Codex を開いています…",1200);'.encode())
+    fast = monitored.replace(spinner,spinner+api+'.window.setStatusBarMessage("$(loading~spin) Codex を開いています…",1200);'.encode())
     patched = {
         panel: Path(__file__).with_name(panel.name).read_bytes(),
         module: Path(__file__).with_name(module.name).read_bytes(),
-        host: queue_host(title_tracking(fast)),
+        host: panel_drafts(queue_host(title_tracking(fast))),
         manifest: update_manifest(originals[manifest]),
     }
     for path in (host, manifest):
         known = (originals[path], patched[path])
         if path == host:
-            known += (previous_host, tabs_host, monitored, fast, title_tracking(fast), title_tracking(fast, prompts=False))
+            known += (queue_host(title_tracking(fast)), previous_host, tabs_host, monitored, fast, title_tracking(fast), title_tracking(fast, prompts=False))
         else:
-            known += (update_manifest(originals[manifest], queue_version=False), update_manifest(originals[manifest], with_account=False),
+            known += (update_manifest(originals[manifest], previous=True), update_manifest(originals[manifest], queue_version=False), update_manifest(originals[manifest], with_account=False),
                       update_manifest(originals[manifest], settings=False))
         if path.read_bytes() not in known:
             raise RuntimeError(f"別の変更を検出しました {path}")
