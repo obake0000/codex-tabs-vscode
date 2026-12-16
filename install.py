@@ -7,7 +7,7 @@ import subprocess
 from pathlib import Path
 
 
-def update_manifest(original, with_account=True, settings=True, queue_version=True, previous=False):
+def update_manifest(original, with_account=True, settings=True, queue_version=True, previous=False, drafts=False):
     package = json.loads(original)
     contributions = package["contributes"]
     commands = {item["command"]: item for item in contributions["commands"]}
@@ -26,7 +26,7 @@ def update_manifest(original, with_account=True, settings=True, queue_version=Tr
     contributions["views"][container] = [{"id": view, "name": "チャット一覧"}]
     if settings and with_account:
         contributions["views"][container] = [
-            {"id":"chatgpt.accountSettings","name":"Codex のアカウント設定" + ((" v1.5.0" if previous else " v1.6.0") if queue_version else ""),
+            {"id":"chatgpt.accountSettings","name":"Codex のアカウント設定" + ((" v1.5.0" if previous else (" v1.6.0" if drafts else " v1.7.0")) if queue_version else ""),
              "type":"webview","initialSize":2,"visibility":"visible"},
             {"id":view,"name":"チャット一覧","initialSize":5}
         ]
@@ -302,20 +302,20 @@ def main():
         if path == host:
             known += (queue_host(title_tracking(fast)), previous_host, tabs_host, monitored, fast, title_tracking(fast), title_tracking(fast, prompts=False))
         else:
-            known += (update_manifest(originals[manifest], previous=True), update_manifest(originals[manifest], queue_version=False), update_manifest(originals[manifest], with_account=False),
+            known += (update_manifest(originals[manifest], drafts=True), update_manifest(originals[manifest], previous=True), update_manifest(originals[manifest], queue_version=False), update_manifest(originals[manifest], with_account=False),
                       update_manifest(originals[manifest], settings=False))
         if path.read_bytes() not in known:
             raise RuntimeError(f"別の変更を検出しました {path}")
-    if panel.exists() and panel.read_bytes().replace(b"\r\n",b"\n") != patched[panel].replace(b"\r\n",b"\n"):
+    import hashlib
+    if panel.exists() and hashlib.sha256(panel.read_bytes().replace(b"\r\n",b"\n")).hexdigest() != "64887a2e439648436eb8fda040a0b331cd1ac73795fbb6847e4a0c936bc2550d" and panel.read_bytes().replace(b"\r\n",b"\n") != patched[panel].replace(b"\r\n",b"\n"):
         raise RuntimeError("別の設定画面があるため中止しました")
     for path in (host, module, panel):
         subprocess.run(["node", "--check"], input=patched[path], check=True)
 
     import compact
-    import hashlib
     if module.exists() and module.read_bytes() != patched[module]:
         digest = hashlib.sha256(module.read_bytes().replace(b"\r\n",b"\n")).hexdigest()
-        if digest not in ("02bce873af36ca59892dd104effd68d3625c17b7d8bc8c71ca5c620143d0b493", "2e604b6a76c25eb38e1b7ea49003999877e479c8d7e5a3be1cb37d6c75111214",
+        if digest not in ("7dc4bcec6d4ff7e292f50b9b1079f71890dbdd2bbc9d7d38600b4a5172a97e59", "02bce873af36ca59892dd104effd68d3625c17b7d8bc8c71ca5c620143d0b493", "2e604b6a76c25eb38e1b7ea49003999877e479c8d7e5a3be1cb37d6c75111214",
                           "853162437df38f5c7fd971072f19d5c5c1c1d7c0a2455eb9da27752c7b9ef5c6",
                           "74ef25a57fe27a3818a2bd75504531c387db463c492f63763e590da814e49613",
                           "af11c5963cadd0e5d29835af5cb22c3164735c842eb8265079dbfa57b31c7cc1"):

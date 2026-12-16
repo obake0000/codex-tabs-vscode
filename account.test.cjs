@@ -44,6 +44,7 @@ function makeHarness({ account = { type: "chatgpt", email: emailA, planType: "pl
         show() { this.visible = true; }, hide() { this.visible = false; }, dispose() { disposed = true; }
     };
     const vscode = {
+        workspace: {isTrusted:true},
         StatusBarAlignment: { Left: 1 },
         window: {
             registerWebviewViewProvider(id,p) {
@@ -93,7 +94,7 @@ function makeHarness({ account = { type: "chatgpt", email: emailA, planType: "pl
         await new Promise(resolve=>setImmediate(resolve));
         return {view,latest:()=>events.at(-1),send:(action,revision=events.at(-1).revision)=>handle({action,revision})};
     }
-    return { panel,setAccount(a){account=a;},api, status, calls, handlers, commands, picks, warnings, opened, subscriptions, choose, chooseLabel,
+    return { vscode, server, panel,setAccount(a){account=a;},api, status, calls, handlers, commands, picks, warnings, opened, subscriptions, choose, chooseLabel,
         setWarningChoice(value) { warningChoice = value; }, notify, get disposed() { return disposed; } };
 }
 
@@ -284,4 +285,18 @@ test("settings omit unavailable limits and ignore hidden view messages",async()=
     p.view.visible=false;
     await p.send("logout");
     assert.equal(h.warnings.length,0);
+});
+
+test("phone action in the signed-in account panel reaches the current server only",async()=>{
+ const h=makeHarness(); const p=await h.panel();const dialogs=[];
+ const previous=h.server.request.bind(h.server);
+ h.server.request=async(m,params)=>{
+   if(!m.startsWith('remoteControl/'))return previous(m,params);
+   dialogs.push(m);return {result:{installationId:'test',status:'disabled',serverName:'test'}};
+ };
+ assert(p.view.webview.html.includes('スマホ接続'));
+ h.vscode.window.showInformationMessage=async(t,o,...buttons)=>{dialogs.push(buttons[0])};
+ await p.send('phone');assert.deepEqual(dialogs,['remoteControl/status/read','この窓で開始']);
+ h.vscode.workspace.isTrusted=false;await p.send('phone');assert.equal(dialogs.length,2);
+ h.vscode.workspace.isTrusted=true;h.vscode.env.remoteName='ssh-remote';await p.send('phone');assert.equal(dialogs.length,2);
 });

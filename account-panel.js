@@ -47,7 +47,7 @@ window.addEventListener('message',({data:d})=>{
   by('details').hidden=!d.details;by('details').textContent=d.details;
   by('actions').replaceChildren();
   if(signed){
-    if(d.canSwitch)act('switch','アカウントを切り替え');
+    if(d.canSwitch){act('phone','スマホ接続');act('switch','アカウントを切り替え');}
     act('logout','ログアウト');
   }else if(d.state==='signedOut')act('login','ログイン');
   else if(d.state==='waiting')act('cancel','ログインを中止');
@@ -93,7 +93,7 @@ function register(v,subscriptions,{id,brand,run,refresh}) {
       const action=message?.action;
       if(action==='ready'){open();return;}
       if(busy||message?.revision!==revision){paint();return;}
-      const allowed={signedIn:info.canSwitch?['switch','logout']:['logout'],signedOut:['login'],waiting:['cancel']};
+      const allowed={signedIn:info.canSwitch?['phone','switch','logout']:['logout'],signedOut:['login'],waiting:['cancel']};
       if(action!=='refresh'&&!(allowed[info.state]||[]).includes(action)){paint();return;}
       busy=true;paint();
       try{if(action==='refresh')await refresh();else await run(action);}

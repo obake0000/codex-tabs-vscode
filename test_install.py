@@ -65,8 +65,8 @@ def verify(root):
         host.write_bytes(src)
         package.write_bytes(manifest)
         ui = {}
-        if root.name == "openai.chatgpt-26.1209.32027-win32-x64":
-            for name in compact.FILES:
+        if root.name in ("openai.chatgpt-26.1209.32027-win32-x64", "openai.chatgpt-26.1212.42035-win32-x64"):
+            for name in (compact.LATEST if "26.1212." in root.name else compact.FILES):
                 original = root.parent/'compact-ui'/root.name/'webview'/name
                 if not original.exists():
                     original = Path.home()/'.vscode/extensions'/root.name/'webview'/name
