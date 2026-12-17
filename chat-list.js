@@ -1,8 +1,16 @@
 "use strict";
 
+const fs = require("node:fs");
+const os = require("node:os");
+const path = require("node:path");
+const { createHash } = require("node:crypto");
+
 const openCommand = "chatgpt.history.open";
 const refreshCommand = "chatgpt.history.refresh";
 const moreCommand = "chatgpt.history.more";
+const auditCommand = "chatgpt.history.auditQueue";
+const AUDIT_MAX_BYTES = 512 * 1024;
+const AUDIT_KEEP_LINES = 500;
 const pageSize = 100;
 const changes = new Set([
     "thread/started", "thread/name/updated", "thread/archived",
@@ -106,6 +114,8 @@ module.exports = function registerChatList(vscode, subscriptions, server, conver
             pages++;
             return refresh();
         }),
+        vscode.commands.registerCommand(auditCommand, () =>
+            module.exports.runQueueAudit(vscode, server, openChat)),
         view.onDidChangeVisibility(({ visible }) => {
             if (visible) { void refresh(); void accounts.refresh(); }
             else { clearTimeout(timer); revision++; }
@@ -247,11 +257,21 @@ module.exports.registerAccount = function registerAccount(vscode, subscriptions,
             canSwitch:a?.type==="chatgpt",usage
         });
     }
+    function formatReset(raw) {
+        if (raw == null) return "";
+        const ms = typeof raw === "number" ? (raw > 1e12 ? raw : raw * 1000) : Date.parse(String(raw));
+        if (!Number.isFinite(ms)) return "";
+        const d = new Date(ms);
+        return `${d.getMonth() + 1}/${d.getDate()} ${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
+    }
     function meters(limits) {
         return [limits?.primary,limits?.secondary].filter(w=>w &&
             Number.isFinite(w.usedPercent)&&w.windowDurationMins>0).map(w=>{
             const n=w.windowDurationMins;
-            return {label:n===10080?"週間":n%1440===0?n/1440+"日":n%60===0?n/60+"時間":n+"分",percent:w.usedPercent};
+            const item={label:n===10080?"週間":n%1440===0?n/1440+"日":n%60===0?n/60+"時間":n+"分",percent:w.usedPercent};
+            const reset=formatReset(w.resetsAt ?? w.resetAt ?? w.resetTime);
+            if(reset)item.detail=`残り ${Math.max(0,Math.min(100,Math.round(100-w.usedPercent)))}% · リセット ${reset}`;
+            return item;
         });
     }
     async function call(method, params) {
@@ -578,3 +598,228 @@ function phoneControls(ui, call, check, pause = ms=>new Promise(done=>setTimeout
     };
 }
 module.exports.phoneControls=phoneControls;
+
+// Local follow-up queue audit log & receipt reconciliation (no auto-resend).
+function auditLogPath(customPath) {
+    if (customPath) return customPath;
+    const base = process.env.LOCALAPPDATA || path.join(os.homedir(), "AppData", "Local");
+    return path.join(base, "CodexTabs", "queue-audit.jsonl");
+}
+
+function normalizeText(value) {
+    return String(value ?? "").replace(/\r\n?/g, "\n").replace(/[ \t]+/g, " ").trim();
+}
+
+function textHash(value) {
+    const norm = normalizeText(value);
+    if (!norm) return "";
+    return createHash("sha256").update(norm, "utf8").digest("hex").slice(0, 16);
+}
+
+function extractMessageText(row) {
+    if (!row || typeof row !== "object") return "";
+    for (const key of ["text", "prompt", "body"]) {
+        if (typeof row[key] === "string" && row[key].trim()) return row[key];
+    }
+    if (typeof row.message?.text === "string" && row.message.text.trim()) return row.message.text;
+    for (const key of ["input", "content"]) {
+        if (Array.isArray(row[key])) {
+            const joined = row[key].filter(p => p && typeof p.text === "string").map(p => p.text).join("\n").trim();
+            if (joined) return joined;
+        }
+    }
+    return "";
+}
+
+function audit(entry, customPath) {
+    try {
+        if (!entry || typeof entry !== "object") return false;
+        const file = auditLogPath(customPath);
+        const dir = path.dirname(file);
+        fs.mkdirSync(dir, { recursive: true });
+        const rawText = typeof entry.text === "string" ? entry.text : extractMessageText(entry.row);
+        const norm = normalizeText(rawText);
+        const row = {
+            at: entry.at || new Date().toISOString(),
+            event: String(entry.event || "unknown").slice(0, 40),
+            threadId: typeof entry.threadId === "string" ? entry.threadId.slice(0, 80) : "",
+            messageId: typeof entry.messageId === "string" ? entry.messageId.slice(0, 80) :
+                (typeof entry.row?.id === "string" ? entry.row.id.slice(0, 80) : ""),
+            reason: typeof entry.reason === "string" ? cleanTitle(entry.reason).slice(0, 160) : "",
+            status: typeof entry.status === "string" ? entry.status.slice(0, 40) :
+                (typeof entry.row?.submission?.status === "string" ? entry.row.submission.status.slice(0, 40) : ""),
+            textHash: entry.textHash || textHash(norm),
+            length: Number.isFinite(entry.length) ? entry.length : norm.length,
+            preview: typeof entry.preview === "string" ? cleanTitle(entry.preview).slice(0, 80) : cleanTitle(norm).slice(0, 80)
+        };
+        if (Number.isFinite(entry.attempt)) row.attempt = entry.attempt;
+        if (Number.isFinite(entry.attempts)) row.attempts = entry.attempts;
+        fs.appendFileSync(file, JSON.stringify(row) + "\n", "utf8");
+        try {
+            const st = fs.statSync(file);
+            if (st.size > AUDIT_MAX_BYTES) {
+                const lines = fs.readFileSync(file, "utf8").split(/\r?\n/).filter(Boolean);
+                const keep = lines.slice(-AUDIT_KEEP_LINES).join("\n") + "\n";
+                const tmp = file + "." + process.pid + ".tmp";
+                fs.writeFileSync(tmp, keep, "utf8");
+                fs.renameSync(tmp, file);
+            }
+        } catch { /* Rotation is best-effort. */ }
+        return true;
+    } catch { return false; }
+}
+
+function readAudit(customPath, limit = 300) {
+    try {
+        const file = auditLogPath(customPath);
+        if (!fs.existsSync(file)) return [];
+        const lines = fs.readFileSync(file, "utf8").split(/\r?\n/).filter(Boolean);
+        const out = [];
+        for (const line of lines.slice(-limit)) {
+            try {
+                const obj = JSON.parse(line);
+                if (obj && typeof obj === "object" && obj.event) out.push(obj);
+            } catch { /* Ignore partial lines. */ }
+        }
+        return out;
+    } catch { return []; }
+}
+
+function reconcileAudit(records, receivedByThread = new Map(), activeQueueIds = new Set()) {
+    const items = new Map();
+    const order = [];
+    for (let i = 0; i < records.length; i++) {
+        const r = records[i];
+        if (!r || !r.threadId) continue;
+        const key = r.messageId ? `${r.threadId}:${r.messageId}` : `${r.threadId}:h:${r.textHash || i}`;
+        let item = items.get(key);
+        if (!item) {
+            item = {
+                key,
+                threadId: r.threadId,
+                messageId: r.messageId || "",
+                textHash: r.textHash || "",
+                preview: r.preview || "",
+                length: r.length || 0,
+                firstAt: r.at || "",
+                lastAt: r.at || "",
+                lastEvent: r.event,
+                lastReason: r.reason || "",
+                events: []
+            };
+            items.set(key, item);
+            order.push(item);
+        }
+        item.lastAt = r.at || item.lastAt;
+        item.lastEvent = r.event;
+        if (r.reason) item.lastReason = r.reason;
+        if (!item.textHash && r.textHash) item.textHash = r.textHash;
+        if (!item.preview && r.preview) item.preview = r.preview;
+        if (!item.length && r.length) item.length = r.length;
+        item.events.push(r.event);
+    }
+
+    // Count received messages per thread+hash so repeated identical prompts are matched accurately.
+    const remainingCounts = new Map();
+    for (const [threadId, texts] of receivedByThread instanceof Map ? receivedByThread.entries() : Object.entries(receivedByThread || {})) {
+        const counts = new Map();
+        for (const raw of texts || []) {
+            const h = textHash(raw);
+            if (h) counts.set(h, (counts.get(h) || 0) + 1);
+        }
+        remainingCounts.set(threadId, counts);
+    }
+
+    const received = [];
+    const queued = [];
+    const removed = [];
+    const missing = [];
+    for (const item of order) {
+        const counts = remainingCounts.get(item.threadId);
+        const hasReceipt = item.textHash && counts && (counts.get(item.textHash) || 0) > 0;
+        if (item.events.includes("sent") || hasReceipt) {
+            if (hasReceipt) counts.set(item.textHash, counts.get(item.textHash) - 1);
+            received.push({ ...item, state: "received" });
+        } else if (item.messageId && activeQueueIds.has(item.messageId)) {
+            queued.push({ ...item, state: "queued" });
+        } else if (item.lastEvent === "removed" || item.lastEvent === "cleared") {
+            removed.push({ ...item, state: "removed" });
+        } else {
+            missing.push({ ...item, state: "missing" });
+        }
+    }
+    return { received, queued, removed, missing };
+}
+
+async function fetchReceivedTexts(server, threadId) {
+    const texts = [];
+    let cursor = null;
+    for (let page = 0; page < 3; page++) {
+        const { result, error } = await server.request("thread/turns/list", {
+            threadId, limit: 20, sortDirection: "desc", itemsView: "summary", cursor
+        });
+        if (error || !Array.isArray(result?.data)) break;
+        for (const turn of result.data) {
+            for (const item of turn.items || []) {
+                if (item.type !== "userMessage" || !Array.isArray(item.content)) continue;
+                const text = item.content.filter(p => p.type === "text" && typeof p.text === "string")
+                    .map(p => p.text).join("\n");
+                if (text.trim()) texts.push(text);
+            }
+        }
+        cursor = result.nextCursor || null;
+        if (!cursor) break;
+    }
+    return texts;
+}
+
+async function runQueueAudit(vscode, server, openChat, customPath) {
+    const records = readAudit(customPath, 300);
+    if (!records.length) {
+        await vscode.window.showInformationMessage("追加入力の記録はまだありません。次回の追加入力から自動で記録・照合されます。");
+        return { received: [], queued: [], removed: [], missing: [] };
+    }
+    const threadIds = [...new Set(records.map(r => r.threadId).filter(validId))].slice(-12);
+    const receivedByThread = new Map();
+    for (const tid of threadIds) {
+        try {
+            receivedByThread.set(tid, await fetchReceivedTexts(server, tid));
+        } catch {
+            receivedByThread.set(tid, []);
+        }
+    }
+    const result = reconcileAudit(records, receivedByThread, new Set());
+    if (!result.missing.length) {
+        await vscode.window.showInformationMessage(
+            `未着の追加入力はありません（受信済みで重複除外 ${result.received.length} 件 / 削除 ${result.removed.length} 件）。`
+        );
+        return result;
+    }
+    const items = result.missing.slice().reverse().map(m => ({
+        label: `$(warning) ${m.preview || "(本文記録なし)"}`,
+        description: `${m.lastEvent}${m.lastReason ? " · " + m.lastReason : ""}`,
+        detail: `時刻: ${m.lastAt} · 会話ID: ${m.threadId.slice(0, 8)}…（自動再送はしません）`,
+        entry: m
+    }));
+    const pick = await vscode.window.showQuickPick(items, {
+        title: `未着候補 ${result.missing.length} 件（受信済み重複除外 ${result.received.length} 件）`,
+        placeHolder: "選ぶとプレビューをコピーします（自動送信はしません）"
+    });
+    if (pick?.entry) {
+        const summary = `[未着候補] ${pick.entry.preview}\n時刻: ${pick.entry.lastAt}\n状態: ${pick.entry.lastEvent} (${pick.entry.lastReason || "理由記録なし"})\n会話ID: ${pick.entry.threadId}`;
+        if (vscode.env?.clipboard?.writeText) await vscode.env.clipboard.writeText(summary);
+        if (typeof openChat === "function" && validId(pick.entry.threadId)) {
+            void openChat(pick.entry.threadId).catch(() => {});
+        }
+        await vscode.window.showInformationMessage("未着候補の内容をコピーしました。会話を確認してから必要な文だけ手動で送ってください。");
+    }
+    return result;
+}
+
+module.exports.audit = audit;
+module.exports.readAudit = readAudit;
+module.exports.reconcileAudit = reconcileAudit;
+module.exports.normalizeText = normalizeText;
+module.exports.textHash = textHash;
+module.exports.auditLogPath = auditLogPath;
+module.exports.runQueueAudit = runQueueAudit;

@@ -29,12 +29,12 @@ const Manager=CODEHERE;
 const newer=NEWFLAG;
 const row={id:'old',context:{},text:'same'},edit={id:'new',context:{},text:'changed'};
 async function fixture(){
- let ready=false,lock=true,other=false,writing=false,events,tries=0,sent=[],warnings=[],state={t:[row]};
- let m=new Manager({storage:{read:()=>({value:state}),load:async()=>state,update:async fn=>{state=fn(state)}},logger:{warning:s=>warnings.push(s),error:s=>warnings.push(s)},loadMessageHistory:async()=>{},findUnacceptedMessageIds:(t,ids)=>new Set(ids),hasLocalHistorySubscription:()=>true,canSend:()=>ready,
+ let ready=false,lock=true,other=false,writing=false,events,tries=0,sent=[],warnings=[],audits=[],state={t:[row]};
+ let m=new Manager({storage:{read:()=>({value:state}),load:async()=>state,update:async fn=>{state=fn(state)}},logger:{warning:s=>warnings.push(s),error:s=>warnings.push(s)},tabsAudit:e=>audits.push(e),loadMessageHistory:async()=>{},findUnacceptedMessageIds:(t,ids)=>new Set(ids),hasLocalHistorySubscription:()=>true,canSend:()=>ready,
  execution:()=>({subscribe:e=>{events=e;return ()=>{}},isClientReady:()=>true,tryAcquireStartTurn:()=>!other,releaseStartTurn(){},acquireSendLock:async()=>lock?{release(){}}:null,errorReason:e=>e.message,prepare:async(t,msg)=>{tries++;if(writing)throw Error('thread t already has an active writer');return {submission:{conversationId:t,steer:{restoreMessage:{context:{}}}}}}})});
  m.submission.submitPrepared=async()=>{sent.push('once');return {status:'sent',turnId:'x'}};
  await flush();
- return {m,sent,warnings,tries:()=>tries,complete(){events.turnCompleted({conversationId:'t',status:'completed'})},set(o){if('ready'in o)ready=o.ready;if('lock'in o)lock=o.lock;if('other'in o)other=o.other;if('writing'in o)writing=o.writing},state:()=>state,replace:r=>state.t=[r]};
+ return {m,sent,warnings,audits,tries:()=>tries,complete(){events.turnCompleted({conversationId:'t',status:'completed'})},set(o){if('ready'in o)ready=o.ready;if('lock'in o)lock=o.lock;if('other'in o)other=o.other;if('writing'in o)writing=o.writing},state:()=>state,replace:r=>state.t=[r]};
 }
 (async()=>{
  let f=await fixture();let pos={messageId:'old',nextMessageId:'tail'};
@@ -60,9 +60,19 @@ async function fixture(){
   let f=await fixture();f.complete();await flush();f.set({ready:true});f.replace({...row,...extra});await pass();assert.equal(f.sent.length,0);f.m.dispose();
  }
  f=await fixture();f.set({ready:true,writing:true});f.complete();await flush();for(let i=0;i<9;i++)await pass();
- assert.equal(f.sent.length,0);assert.equal(f.tries(),6);assert.equal(jobs.size,0);assert.match(f.state().t[0].pausedReason,/active writer/);f.m.dispose();
+ assert.equal(f.sent.length,0);assert.equal(f.tries(),6);assert.equal(jobs.size,0);assert.match(f.state().t[0].pausedReason,/active writer/);
+ assert(f.audits.some(a=>a.event==='defer'&&a.reason==='active-writer'),'active-writer audit logged');
+ assert(f.audits.some(a=>a.event==='recheck-exhausted'),'recheck-exhausted audit logged');
+ f.m.dispose();
+ // v1.8.0: pending status and late canSend are rechecked and logged.
+ f=await fixture();
+ assert(f.audits.some(a=>a.event==='defer'&&a.reason==='canSend-false'),'canSend-false audit logged');
+ f.replace({...row,id:'pending-1',submission:{hostId:void 0,status:'pending'}});
+ assert.equal(f.m.tabsRecheck('t',f.state().t[0],'pending-check'),true);
+ assert(f.audits.some(a=>a.event==='recheck'&&a.reason==='pending-check'));
+ f.m.dispose();
  f=await fixture();f.complete();f.m.dispose();await pass();assert.equal(f.sent.length,0);assert.equal(jobs.size,0);
- console.log('PASS double save, lock, start race, writer, pause, replacement, unknown, sending, bounded retry, disposal');
+ console.log('PASS double save, lock, start race, writer, pause, replacement, unknown, sending, bounded retry, disposal, audit, pending');
 })().catch(e=>{console.error(e);process.exitCode=1});
 """.replace('CODEHERE',code).replace('NEWFLAG','true' if new else 'false').replace('CALLBACK',callback).replace('ENTRY',entry)
  r=subprocess.run(['node'],input=testcode.encode(),capture_output=True)

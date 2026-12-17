@@ -7,7 +7,7 @@ import subprocess
 from pathlib import Path
 
 
-def update_manifest(original, with_account=True, settings=True, queue_version=True, previous=False, drafts=False):
+def update_manifest(original, with_account=True, settings=True, queue_version=True, previous=False, drafts=False, mobile=False):
     package = json.loads(original)
     contributions = package["contributes"]
     commands = {item["command"]: item for item in contributions["commands"]}
@@ -25,8 +25,9 @@ def update_manifest(original, with_account=True, settings=True, queue_version=Tr
     })
     contributions["views"][container] = [{"id": view, "name": "チャット一覧"}]
     if settings and with_account:
+        ver_label = " v1.5.0" if previous else (" v1.6.0" if drafts else (" v1.7.0" if mobile else " v1.8.0"))
         contributions["views"][container] = [
-            {"id":"chatgpt.accountSettings","name":"Codex のアカウント設定" + ((" v1.5.0" if previous else (" v1.6.0" if drafts else " v1.7.0")) if queue_version else ""),
+            {"id":"chatgpt.accountSettings","name":"Codex のアカウント設定" + (ver_label if queue_version else ""),
              "type":"webview","initialSize":2,"visibility":"visible"},
             {"id":view,"name":"チャット一覧","initialSize":5}
         ]
@@ -42,6 +43,8 @@ def update_manifest(original, with_account=True, settings=True, queue_version=Tr
             "when":"activeCustomEditorId == chatgpt.conversationEditor || activeEditor == chatgpt.conversationEditor"
         })
     actions = [("new", "新しいチャットをタブで開く", "plus"), ("refresh", "一覧を更新", "refresh")]
+    if settings and with_account and queue_version and not previous and not drafts and not mobile:
+        actions.append(("auditQueue", "未着の追加入力を確認", "checklist"))
     if with_account:
         actions.insert(0, ("account", "アカウントを確認・切り替え・ログイン・ログアウト", "account"))
     for order, (name, title, icon) in enumerate(actions):
@@ -53,7 +56,7 @@ def update_manifest(original, with_account=True, settings=True, queue_version=Tr
             contributions["menus"].setdefault("view/title", []).append({
                 "command": command, "when": f"view == {view}", "group": f"navigation@{order + 1}"
             })
-        if name != "account":
+        if name not in ("account", "auditQueue"):
             contributions["menus"].setdefault("commandPalette", []).append({
                 "command": command, "when": "false"
             })
@@ -160,19 +163,20 @@ def title_tracking(host, prompts=True):
     return source.replace(anchor,anchor.split("{")[0]+"{"+handler+anchor.split("{",1)[1]).encode()
 
 
-def queue_host(host):
-    """Recheck native admission, never submit from a timer or take another writer's lock."""
+def queue_host(host, v180=True):
+    """Recheck native admission, log queue audit events, never submit from a timer or take another writer's lock."""
     source = host.decode()
     current = 'let E=n.tryAcquireStartTurn(r);if(l=typeof E=="boolean"' in source
-    def change(old, new):
+    def change(old, new, adapt_i=True):
         nonlocal source
-        if current:
+        if current and adapt_i:
             old, new = (re.sub(r"\bI\b", "E", text) for text in (old, new))
         if source.count(old) != 1:
-            raise RuntimeError("キューの構成が変わりました。変更を中止します")
+            raise RuntimeError(f"キューの構成が変わりました。変更を中止します: {old[:60]}")
         source = source.replace(old, new)
 
-    methods = """
+    if not v180:
+        methods = """
     tabsWakeups=new Map;
     tabsCancelWake(thread){
       const entry=this.tabsWakeups.get(thread);
@@ -206,26 +210,134 @@ def queue_host(host):
       return true;
     }
     """
+        change('automaticTurnDeferrals=new Map;preparedSends=',methods+'automaticTurnDeferrals=new Map;preparedSends=')
+        change('this.receiptChecks.clear(),this.checkSendingReceipt.clear()',
+               'this.receiptChecks.clear();'
+               'for(const thread of this.tabsWakeups.keys())this.tabsCancelWake(thread);this.checkSendingReceipt.clear()')
+        change('this.checkSendingReceipt.get(n)?.(),this.#l(n))',
+               'this.checkSendingReceipt.get(n)?.(),this.#l(n),o==="completed"&&this.tabsRecheck(n))')
+        change('let o=this.#v(r);if(o?.submission?.status==="outcome-unknown"',
+               'let o=this.#v(r);if(this.tabsWakeups.has(r)&&this.tabsWakeups.get(r).id!==o?.id)this.tabsCancelWake(r);'
+               'if(o?.submission?.status==="outcome-unknown"')
+        change('if(!c&&d&&i!=null)try{m.onError?.(r,i,I)}',
+               'if(o==null&&!c&&!d&&i!=null&&i.submission==null&&'
+               '/already has (?:an active|a live local) writer/i.test(String(I?.message))&&'
+               'this.tabsRecheck(r,i))return;'
+               'if(!c&&d&&i!=null)try{m.onError?.(r,i,I)}')
+        change('if(l=typeof I=="boolean"?I:await I,!l||!g()',
+               'if(l=typeof I=="boolean"?I:await I,!l&&o==null&&this.tabsRecheck(r,i),!l||!g()')
+        change('if(u=await n.acquireSendLock(r,i.id),u==null||!g())return;',
+               'if(u=await n.acquireSendLock(r,i.id),u==null||!g()){if(u==null&&o==null)this.tabsRecheck(r,i);return;}')
+        change('let i=r.filter(u=>u.id!==n.id),s=i.findIndex(u=>u.id===o.nextMessageId)',
+               'const prior=r.find(u=>u.id===o.messageId);'
+               'if(prior&&(prior.pausedReason!=null||prior.preparation!=null||prior.submission!=null&&prior.submission.status!=="queued"))'
+               'throw new Error("編集元の状態が変わりました。順番待ちを確認してください。");'
+               'let i=r.filter(u=>u.id!==n.id&&u.id!==o.messageId),s=i.findIndex(u=>u.id===o.nextMessageId)')
+        return source.encode()
+
+    methods = """
+    tabsWakeups=new Map;
+    tabsAudit(event,thread,row,reason="",extra={}){
+      try{
+        const payload={event,threadId:thread,row,reason,...extra};
+        this.options?.tabsAudit?.(payload);
+        if(typeof require==="function"){require("./chat-list.js").audit?.(payload);}
+      }catch{}
+    }
+    tabsCancelWake(thread){
+      const entry=this.tabsWakeups.get(thread);
+      if(entry)clearTimeout(entry.timer);
+      this.tabsWakeups.delete(thread);
+    }
+    tabsRecheck(thread,row=this.#v(thread),reason="recheck"){
+      const st=row?.submission?.status;
+      if(this.disposed||!row?.id||row.pausedReason!=null||
+         row.preparation!=null||(st!=null&&st!=="queued"&&st!=="pending"))return false;
+      let entry=this.tabsWakeups.get(thread);
+      if(entry?.id!==row.id){
+        this.tabsCancelWake(thread);
+        entry={id:row.id,count:0,timer:null};
+        this.tabsWakeups.set(thread,entry);
+      }
+      if(entry.timer!=null)return true;
+      const delays=[350,1200,3500,9000,20000];
+      if(entry.count>=delays.length){
+        if(!entry.exhausted){entry.exhausted=true;this.tabsAudit("recheck-exhausted",thread,row,reason,{attempts:entry.count});}
+        return false;
+      }
+      const nextAttempt=entry.count+1;
+      this.tabsAudit("recheck",thread,row,reason,{attempt:nextAttempt});
+      entry.timer=setTimeout(()=>{
+        if(this.tabsWakeups.get(thread)!==entry)return;
+        entry.timer=null;
+        const next=this.#v(thread);
+        const nst=next?.submission?.status;
+        if(this.disposed||!next||next.id!==entry.id||next.pausedReason!=null||
+           next.preparation!=null||(nst!=null&&nst!=="queued"&&nst!=="pending")){
+          this.tabsCancelWake(thread);return;
+        }
+        this.#l(thread);
+        if(entry.count<delays.length)this.tabsRecheck(thread,next,reason);
+        else if(!entry.exhausted){entry.exhausted=true;this.tabsAudit("recheck-exhausted",thread,next,reason,{attempts:entry.count});}
+      },delays[entry.count++]);
+      entry.timer.unref?.();
+      return true;
+    }
+    """
     change('automaticTurnDeferrals=new Map;preparedSends=',methods+'automaticTurnDeferrals=new Map;preparedSends=')
     change('this.receiptChecks.clear(),this.checkSendingReceipt.clear()',
            'this.receiptChecks.clear();'
            'for(const thread of this.tabsWakeups.keys())this.tabsCancelWake(thread);this.checkSendingReceipt.clear()')
     change('this.checkSendingReceipt.get(n)?.(),this.#l(n))',
-           'this.checkSendingReceipt.get(n)?.(),this.#l(n),o==="completed"&&this.tabsRecheck(n))')
+           'this.checkSendingReceipt.get(n)?.(),this.#l(n),o==="completed"&&this.tabsRecheck(n,void 0,"turn-completed"))')
     change('let o=this.#v(r);if(o?.submission?.status==="outcome-unknown"',
            'let o=this.#v(r);if(this.tabsWakeups.has(r)&&this.tabsWakeups.get(r).id!==o?.id)this.tabsCancelWake(r);'
            'if(o?.submission?.status==="outcome-unknown"')
-    # A busy writer during preparation has not received this instruction.
-    # Keep the original failure handling after any dispatch or after exhausting retries.
+    change('async#r(r,n,o,i,s,a,l=n){',
+           'async#r(r,n,o,i,s,a,l=n){this.tabsAudit("enqueue",r,n,"queue-add");', adapt_i=False)
+    eq_mod = 'bo' if current else 'go'
+    guard_old = f'if(!g()||i==null||f!=null&&!(0,{eq_mod}.default)(i,f)||o?.expected&&!(0,{eq_mod}.default)(i,o.expected))return;'
+    guard_new = (
+        'if(o==null&&i!=null&&!g()){'
+        'const why=!this.options.canSend(r,i)?"canSend-false":this.automaticTurnDeferrals.has(r)?"deferred":'
+        '!n.isClientReady(r,i)?"not-ready":"guard-false";'
+        'this.tabsAudit("defer",r,i,why);this.tabsRecheck(r,i,why);}'
+        + guard_old
+    )
+    change(guard_old, guard_new, adapt_i=False)
     change('if(!c&&d&&i!=null)try{m.onError?.(r,i,I)}',
            'if(o==null&&!c&&!d&&i!=null&&i.submission==null&&'
            '/already has (?:an active|a live local) writer/i.test(String(I?.message))&&'
-           'this.tabsRecheck(r,i))return;'
+           '(this.tabsAudit("defer",r,i,"active-writer"),this.tabsRecheck(r,i,"active-writer")))return;'
            'if(!c&&d&&i!=null)try{m.onError?.(r,i,I)}')
     change('if(l=typeof I=="boolean"?I:await I,!l||!g()',
-           'if(l=typeof I=="boolean"?I:await I,!l&&o==null&&this.tabsRecheck(r,i),!l||!g()')
+           'if(l=typeof I=="boolean"?I:await I,!l&&o==null&&(this.tabsAudit("defer",r,i,"start-race"),this.tabsRecheck(r,i,"start-race")),!l||!g()')
     change('if(u=await n.acquireSendLock(r,i.id),u==null||!g())return;',
-           'if(u=await n.acquireSendLock(r,i.id),u==null||!g()){if(u==null&&o==null)this.tabsRecheck(r,i);return;}')
+           'if(u=await n.acquireSendLock(r,i.id),u==null||!g()){if(u==null&&o==null){this.tabsAudit("defer",r,i,"lock-busy");this.tabsRecheck(r,i,"lock-busy");}return;}')
+    if current:
+        change('if(c=W.status==="sent"||W.serverAccepted===!0||this.serverQueue?.findByClientMessageId(r,G.id)!=null,d&&m.onResult?.(r,G,W),c){',
+               'if(c=W.status==="sent"||W.serverAccepted===!0||this.serverQueue?.findByClientMessageId(r,G.id)!=null,d&&m.onResult?.(r,G,W),c){this.tabsAudit("sent",r,G,"dispatched");', adapt_i=False)
+        change('return B.status==="sent"&&(c=!0,this.disposed||this.mutate(r,G=>G.filter($=>!(0,bo.default)($,i)),y)),m.onResult?.(r,i,B)',
+               'return B.status==="sent"&&(c=!0,this.tabsAudit("sent",r,i,"dispatched"),this.disposed||this.mutate(r,G=>G.filter($=>!(0,bo.default)($,i)),y)),m.onResult?.(r,i,B)', adapt_i=False)
+        change('if(E instanceof cl||o==null&&E instanceof gi){if(a!=null)return a;i?.submission?.status==="sending"&&this.options.hasLocalHistorySubscription(r)&&await v(i,f??{...i,submission:{...i.submission,status:"pending"}}),d&&i!=null&&m.onResult?.(r,i,{status:"deferred"});return}',
+               'if(E instanceof cl||o==null&&E instanceof gi){if(a!=null)return a;if(i?.submission?.status==="sending"&&this.options.hasLocalHistorySubscription(r)){await v(i,f??{...i,submission:{...i.submission,status:"pending"}});if(o==null){this.tabsAudit("defer",r,i,"aborted-retry");this.tabsRecheck(r,this.#v(r),"aborted-retry");}}d&&i!=null&&m.onResult?.(r,i,{status:"deferred"});return}', adapt_i=False)
+        change('if(i?.submission!=null&&!this.disposed){let _=f?.submission?.status==="outcome-unknown"||i.submission.status==="sending"&&!(E instanceof Fr)&&!(E instanceof Ir&&E.delivery.stage==="not-sent");',
+               'if(i?.submission!=null&&!this.disposed){let _=f?.submission?.status==="outcome-unknown"||i.submission.status==="sending"&&!(E instanceof Fr)&&!(E instanceof Ir&&E.delivery.stage==="not-sent");this.tabsAudit(_?"outcome-unknown":"error",r,i,String(E?.message||"submission-error"));', adapt_i=False)
+    else:
+        change('if(c=U.status==="sent"||U.serverAccepted===!0||this.serverQueue?.findByClientMessageId(r,$.id)!=null,d&&m.onResult?.(r,$,U),c){',
+               'if(c=U.status==="sent"||U.serverAccepted===!0||this.serverQueue?.findByClientMessageId(r,$.id)!=null,d&&m.onResult?.(r,$,U),c){this.tabsAudit("sent",r,$,"dispatched");', adapt_i=False)
+        change('return q.status==="sent"&&(c=!0,this.disposed||this.mutate(r,$=>$.filter(j=>!(0,go.default)(j,i)),y)),m.onResult?.(r,i,q)',
+               'return q.status==="sent"&&(c=!0,this.tabsAudit("sent",r,i,"dispatched"),this.disposed||this.mutate(r,$=>$.filter(j=>!(0,go.default)(j,i)),y)),m.onResult?.(r,i,q)', adapt_i=False)
+        change('if(I instanceof Ya||o==null&&I instanceof ci){if(a!=null)return a;i?.submission?.status==="sending"&&this.options.hasLocalHistorySubscription(r)&&await v(i,f??{...i,submission:{...i.submission,status:"pending"}}),d&&i!=null&&m.onResult?.(r,i,{status:"deferred"});return}',
+               'if(I instanceof Ya||o==null&&I instanceof ci){if(a!=null)return a;if(i?.submission?.status==="sending"&&this.options.hasLocalHistorySubscription(r)){await v(i,f??{...i,submission:{...i.submission,status:"pending"}});if(o==null){this.tabsAudit("defer",r,i,"aborted-retry");this.tabsRecheck(r,this.#v(r),"aborted-retry");}}d&&i!=null&&m.onResult?.(r,i,{status:"deferred"});return}', adapt_i=False)
+        change('if(i?.submission!=null&&!this.disposed){let P=f?.submission?.status==="outcome-unknown"||i.submission.status==="sending"&&!(I instanceof wr)&&!(I instanceof mr&&I.delivery.stage==="not-sent");',
+               'if(i?.submission!=null&&!this.disposed){let P=f?.submission?.status==="outcome-unknown"||i.submission.status==="sending"&&!(I instanceof wr)&&!(I instanceof mr&&I.delivery.stage==="not-sent");this.tabsAudit(P?"outcome-unknown":"error",r,i,String(I?.message||"submission-error"));', adapt_i=False)
+    change('if(this.options.logger.warning("Failed to execute queued message",{safe:{},sensitive:{conversationId:r,error:I}})',
+           'this.tabsAudit("error",r,i,String(I?.message||"error"));if(this.options.logger.warning("Failed to execute queued message",{safe:{},sensitive:{conversationId:r,error:I}})')
+    change('for(let c of u)this.#T(r,c.id);',
+           'for(let c of u){this.tabsAudit("cleared",r,c,"queue-cleared");this.#T(r,c.id);}', adapt_i=False)
+    change('return!u||m==null?null:(this.#T(r,n),',
+           'return!u||m==null?null:(this.tabsAudit("removed",r,m,"user-removed"),this.#T(r,n),', adapt_i=False)
     # A concurrent refresh can put the original row back after beginEdit removed it.
     # Only replace the row referenced by this edit. Identical independent prompts survive.
     change('let i=r.filter(u=>u.id!==n.id),s=i.findIndex(u=>u.id===o.nextMessageId)',
@@ -300,14 +412,18 @@ def main():
     for path in (host, manifest):
         known = (originals[path], patched[path])
         if path == host:
-            known += (queue_host(title_tracking(fast)), previous_host, tabs_host, monitored, fast, title_tracking(fast), title_tracking(fast, prompts=False))
+            old_q = queue_host(title_tracking(fast), v180=False)
+            known += (panel_drafts(old_q), old_q, queue_host(title_tracking(fast)), previous_host, tabs_host, monitored, fast, title_tracking(fast), title_tracking(fast, prompts=False))
         else:
-            known += (update_manifest(originals[manifest], drafts=True), update_manifest(originals[manifest], previous=True), update_manifest(originals[manifest], queue_version=False), update_manifest(originals[manifest], with_account=False),
+            known += (update_manifest(originals[manifest], mobile=True), update_manifest(originals[manifest], drafts=True), update_manifest(originals[manifest], previous=True), update_manifest(originals[manifest], queue_version=False), update_manifest(originals[manifest], with_account=False),
                       update_manifest(originals[manifest], settings=False))
         if path.read_bytes() not in known:
             raise RuntimeError(f"別の変更を検出しました {path}")
     import hashlib
-    if panel.exists() and hashlib.sha256(panel.read_bytes().replace(b"\r\n",b"\n")).hexdigest() != "64887a2e439648436eb8fda040a0b331cd1ac73795fbb6847e4a0c936bc2550d" and panel.read_bytes().replace(b"\r\n",b"\n") != patched[panel].replace(b"\r\n",b"\n"):
+    if panel.exists() and hashlib.sha256(panel.read_bytes().replace(b"\r\n",b"\n")).hexdigest() not in (
+        "64887a2e439648436eb8fda040a0b331cd1ac73795fbb6847e4a0c936bc2550d",
+        "28b082e122af8b2c0eb89b55577fa54d0b79e7c7aa7eda0bbd313c55c15ec310",
+    ) and panel.read_bytes().replace(b"\r\n",b"\n") != patched[panel].replace(b"\r\n",b"\n"):
         raise RuntimeError("別の設定画面があるため中止しました")
     for path in (host, module, panel):
         subprocess.run(["node", "--check"], input=patched[path], check=True)
@@ -318,7 +434,8 @@ def main():
         if digest not in ("7dc4bcec6d4ff7e292f50b9b1079f71890dbdd2bbc9d7d38600b4a5172a97e59", "02bce873af36ca59892dd104effd68d3625c17b7d8bc8c71ca5c620143d0b493", "2e604b6a76c25eb38e1b7ea49003999877e479c8d7e5a3be1cb37d6c75111214",
                           "853162437df38f5c7fd971072f19d5c5c1c1d7c0a2455eb9da27752c7b9ef5c6",
                           "74ef25a57fe27a3818a2bd75504531c387db463c492f63763e590da814e49613",
-                          "af11c5963cadd0e5d29835af5cb22c3164735c842eb8265079dbfa57b31c7cc1"):
+                          "af11c5963cadd0e5d29835af5cb22c3164735c842eb8265079dbfa57b31c7cc1",
+                          "2a90ea59210ff5db8638a17f8d024632b3b8a43c3ddc7a0b891ccb80ac01fbbd"):
             raise RuntimeError("別の履歴修正があるため処理を止めました")
     ui = compact.prepare(root, backup.parent / "compact-ui" / root.name, args.restore)
     patched.update(ui)

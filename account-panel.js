@@ -19,7 +19,7 @@ button:hover{background:var(--vscode-button-secondaryHoverBackground,#476171)}bu
 #actions{display:flex;gap:6px;margin-top:9px;flex-wrap:wrap}#actions:empty{margin:0}
 #actions button{flex:auto}#actions button[data-action="login"],#actions button[data-action="switch"]{background:var(--vscode-button-background,#0869aa);color:var(--vscode-button-foreground,#fff)}
 #actions button[data-action="login"]:hover,#actions button[data-action="switch"]:hover{background:var(--vscode-button-hoverBackground,#1177bb)}
-#usage{font-size:.94em}.meter{margin-top:7px}.rail{height:5px;border-radius:5px;margin-top:3px;overflow:hidden;background:var(--vscode-progressBar-background,#568cbe);background:color-mix(in srgb,currentColor 15%,transparent)}.fill{height:100%;background:var(--vscode-progressBar-background,#3794ff)}
+#usage{font-size:.94em}.meter{margin-top:7px}.meter-detail{margin-top:2px;font-size:.86em;color:var(--vscode-descriptionForeground)}.rail{height:5px;border-radius:5px;margin-top:3px;overflow:hidden;background:var(--vscode-progressBar-background,#568cbe);background:color-mix(in srgb,currentColor 15%,transparent)}.fill{height:100%;background:var(--vscode-progressBar-background,#3794ff)}
 @media(max-width:209px){body{padding:4px 7px}#actions button{width:100%}}
 </style></head><body>
 <div class="top"><span id="status" role="status">確認中…</span><button id="refresh" data-action="refresh" title="アカウント情報を更新">↻ 更新</button></div>
@@ -59,7 +59,9 @@ window.addEventListener('message',({data:d})=>{
     const amount=document.createElement('span');amount.textContent=u.percent+'%';
     const rail=document.createElement('div'),fill=document.createElement('div');
     rail.className='rail';fill.className='fill';fill.style.width=u.percent+'%';
-    rail.append(fill);row.append(label,amount);box.append(row,rail);by('usage').append(box);
+    rail.append(fill);row.append(label,amount);box.append(row,rail);
+    if(u.detail){const sub=document.createElement('div');sub.className='meter-detail';sub.textContent=u.detail;box.append(sub);}
+    by('usage').append(box);
   }
   lock(d.busy);
 });
@@ -77,9 +79,11 @@ function register(v,subscriptions,{id,brand,run,refresh}) {
   }
   function update(d){
     const next={state:d.state,email:d.email||'',details:d.details||'',canSwitch:d.canSwitch!==false,
-      usage:(d.usage||[]).filter(u=>Number.isFinite(u.percent)).map(u=>({
-        label:String(u.label),percent:Math.max(0,Math.min(100,Math.round(u.percent)))
-      }))};
+      usage:(d.usage||[]).filter(u=>Number.isFinite(u.percent)).map(u=>{
+        const item={label:String(u.label),percent:Math.max(0,Math.min(100,Math.round(u.percent)))};
+        if(typeof u.detail==='string'&&u.detail.trim())item.detail=u.detail.trim().slice(0,120);
+        return item;
+      })};
     if(next.state!==info.state||next.email!==info.email||next.details!==info.details||next.canSwitch!==info.canSwitch)revision++;
     info=next;paint();
   }
