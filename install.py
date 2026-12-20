@@ -7,7 +7,7 @@ import subprocess
 from pathlib import Path
 
 
-def update_manifest(original, with_account=True, settings=True, queue_version=True, previous=False, drafts=False, mobile=False):
+def update_manifest(original, with_account=True, settings=True, queue_version=True, previous=False, drafts=False, mobile=False, audit=False, v190=False):
     package = json.loads(original)
     contributions = package["contributes"]
     commands = {item["command"]: item for item in contributions["commands"]}
@@ -25,7 +25,7 @@ def update_manifest(original, with_account=True, settings=True, queue_version=Tr
     })
     contributions["views"][container] = [{"id": view, "name": "チャット一覧"}]
     if settings and with_account:
-        ver_label = " v1.5.0" if previous else (" v1.6.0" if drafts else (" v1.7.0" if mobile else " v1.8.0"))
+        ver_label = " v1.5.0" if previous else (" v1.6.0" if drafts else (" v1.7.0" if mobile else (" v1.8.0" if audit else " v1.9.0" if v190 else " v1.10.0")))
         contributions["views"][container] = [
             {"id":"chatgpt.accountSettings","name":"Codex のアカウント設定" + (ver_label if queue_version else ""),
              "type":"webview","initialSize":2,"visibility":"visible"},
@@ -136,19 +136,19 @@ def title_tracking(host, prompts=True):
     # Replace the one-time preview lookup with a disposable, per-editor binding.
     start = source.index("await this.initializeWebview(r),i!=null&&(async()=>{")
     end = source.index("}registerOnDidDisposeForWebviewPanel(", start)
-    current = "await qQe(this.codexMcpConnection,i)" in source[start:end]
-    preview = "qQe" if current else "YKe"
-    if "await "+preview+"(this.codexMcpConnection,i)" not in source[start:end]:
+    # 会話名を取る関数と受信の判定は版ごとに名前が変わる。形が同じ時だけ拾う。
+    found = re.findall(r"await (\w+)\(this\.codexMcpConnection,i\)", source[start:end])
+    if len(found) != 1:
         raise RuntimeError("タブ名の取得方法が変わりました")
+    preview = found[0]
     register = 'require("./chat-list.js").bindTitle'
     source = source[:start] + (
         'i!=null&&'+register+'(r,i,this.codexMcpConnection,'+preview+',()=>this.isPanelAlive(r)),'
         'await this.initializeWebview(r)') + source[end:]
-    anchor = "async handleMessage(t,r){if(!unt(r))switch(r.type){"
-    if current:
-        anchor = anchor.replace("unt(", "rlt(")
-    if source.count(anchor) != 1:
+    anchors = re.findall(r"async handleMessage\(t,r\)\{if\(!\w+\(r\)\)switch\(r\.type\)\{", source)
+    if len(anchors) != 1:
         raise RuntimeError("メッセージ受信部分が変わりました")
+    anchor = anchors[0]
     handler = ('if(r?.type==="codex-tabs-active-id"||'
                '(r?.type==="mcp-request"&&r.request?.method==="turn/start"&&r.hostId==="local")){'
                'const panel=this.findPanelByWebview(t);'
@@ -167,6 +167,9 @@ def queue_host(host, v180=True):
     """Recheck native admission, log queue audit events, never submit from a timer or take another writer's lock."""
     source = host.decode()
     current = 'let E=n.tryAcquireStartTurn(r);if(l=typeof E=="boolean"' in source
+    newest = 'y=this.#v(r),g=(E=!0)=>{let C=o==null?this.#g(r)' in source
+    if newest and not v180:
+        raise RuntimeError("26.1215 には v1.8.0 より前の形はありません")
     def change(old, new, adapt_i=True):
         nonlocal source
         if current and adapt_i:
@@ -284,6 +287,8 @@ def queue_host(host, v180=True):
       return true;
     }
     """
+    if newest:
+        return queue_host_1215(source, methods)
     change('automaticTurnDeferrals=new Map;preparedSends=',methods+'automaticTurnDeferrals=new Map;preparedSends=')
     change('this.receiptChecks.clear(),this.checkSendingReceipt.clear()',
            'this.receiptChecks.clear();'
@@ -348,6 +353,66 @@ def queue_host(host, v180=True):
     return source.encode()
 
 
+def queue_host_1215(source, methods):
+    """26.1215.40051 用。クラスの中の名前が入れ替わった（先頭の行は #g、送信の本体は #w、操作は p）。"""
+    def change(old, new):
+        nonlocal source
+        if source.count(old) != 1:
+            raise RuntimeError(f"キューの構成が変わりました。変更を中止します: {old[:60]}")
+        source = source.replace(old, new)
+
+    if methods.count("this.#v(thread)") != 2:
+        raise RuntimeError("追加する処理の形が変わりました")
+    methods = methods.replace("this.#v(thread)", "this.#g(thread)")
+    change('automaticTurnDeferrals=new Map;preparedSends=',methods+'automaticTurnDeferrals=new Map;preparedSends=')
+    change('this.receiptChecks.clear(),this.checkSendingReceipt.clear()',
+           'this.receiptChecks.clear();'
+           'for(const thread of this.tabsWakeups.keys())this.tabsCancelWake(thread);this.checkSendingReceipt.clear()')
+    change('this.checkSendingReceipt.get(o)?.(),this.#l(o))',
+           'this.checkSendingReceipt.get(o)?.(),this.#l(o),i==="completed"&&this.tabsRecheck(o,void 0,"turn-completed"))')
+    change('let i=this.#g(r);if(i?.submission?.status==="outcome-unknown"',
+           'let i=this.#g(r);if(this.tabsWakeups.has(r)&&this.tabsWakeups.get(r).id!==i?.id)this.tabsCancelWake(r);'
+           'if(i?.submission?.status==="outcome-unknown"')
+    change('async#r(r,n,o,i,s,a,l=n){',
+           'async#r(r,n,o,i,s,a,l=n){this.tabsAudit("enqueue",r,n,"queue-add");')
+    guard = 'if(!g()||i==null||f!=null&&!(0,Lo.default)(i,f)||o?.expected&&!(0,Lo.default)(i,o.expected))return;'
+    change(guard,
+           'if(o==null&&i!=null&&!g()){'
+           'const why=!this.options.canSend(r,i)?"canSend-false":this.automaticTurnDeferrals.has(r)?"deferred":'
+           '!n.isClientReady(r,i)?"not-ready":"guard-false";'
+           'this.tabsAudit("defer",r,i,why);this.tabsRecheck(r,i,why);}' + guard)
+    change('if(!c&&d&&i!=null)try{p.onError?.(r,i,E)}',
+           'if(o==null&&!c&&!d&&i!=null&&i.submission==null&&'
+           '/already has (?:an active|a live local) writer/i.test(String(E?.message))&&'
+           '(this.tabsAudit("defer",r,i,"active-writer"),this.tabsRecheck(r,i,"active-writer")))return;'
+           'if(!c&&d&&i!=null)try{p.onError?.(r,i,E)}')
+    change('if(l=typeof E=="boolean"?E:await E,!l||!g()',
+           'if(l=typeof E=="boolean"?E:await E,!l&&o==null&&(this.tabsAudit("defer",r,i,"start-race"),this.tabsRecheck(r,i,"start-race")),!l||!g()')
+    change('if(u=await n.acquireSendLock(r,i.id),u==null||!g())return;',
+           'if(u=await n.acquireSendLock(r,i.id),u==null||!g()){if(u==null&&o==null){this.tabsAudit("defer",r,i,"lock-busy");this.tabsRecheck(r,i,"lock-busy");}return;}')
+    change('if(c=J.status==="sent"||J.serverAccepted===!0||this.serverQueue?.findByClientMessageId(r,H.id)!=null,d&&p.onResult?.(r,H,J),c){',
+           'if(c=J.status==="sent"||J.serverAccepted===!0||this.serverQueue?.findByClientMessageId(r,H.id)!=null,d&&p.onResult?.(r,H,J),c){this.tabsAudit("sent",r,H,"dispatched");')
+    change('return j.status==="sent"&&(c=!0,this.disposed||this.mutate(r,H=>H.filter(Z=>!(0,Lo.default)(Z,i)),y)),p.onResult?.(r,i,j)',
+           'return j.status==="sent"&&(c=!0,this.tabsAudit("sent",r,i,"dispatched"),this.disposed||this.mutate(r,H=>H.filter(Z=>!(0,Lo.default)(Z,i)),y)),p.onResult?.(r,i,j)')
+    change('if(E instanceof dl||o==null&&E instanceof Ci){if(a!=null)return a;i?.submission?.status==="sending"&&this.options.hasLocalHistorySubscription(r)&&await S(i,f??{...i,submission:{...i.submission,status:"pending"}}),d&&i!=null&&p.onResult?.(r,i,{status:"deferred"});return}',
+           'if(E instanceof dl||o==null&&E instanceof Ci){if(a!=null)return a;if(i?.submission?.status==="sending"&&this.options.hasLocalHistorySubscription(r)){await S(i,f??{...i,submission:{...i.submission,status:"pending"}});if(o==null){this.tabsAudit("defer",r,i,"aborted-retry");this.tabsRecheck(r,this.#g(r),"aborted-retry");}}d&&i!=null&&p.onResult?.(r,i,{status:"deferred"});return}')
+    change('if(i?.submission!=null&&!this.disposed){let C=f?.submission?.status==="outcome-unknown"||i.submission.status==="sending"&&!(E instanceof Yr)&&!(E instanceof Mr&&E.delivery.stage==="not-sent");',
+           'if(i?.submission!=null&&!this.disposed){let C=f?.submission?.status==="outcome-unknown"||i.submission.status==="sending"&&!(E instanceof Yr)&&!(E instanceof Mr&&E.delivery.stage==="not-sent");this.tabsAudit(C?"outcome-unknown":"error",r,i,String(E?.message||"submission-error"));')
+    # この版は「止めた理由を書く」と「警告を出す」が1つの if にまとまっている。その手前で記録する。
+    failed = 'if(!c&&!this.disposed&&i!=null&&(o!=null||this.options.hasLocalHistorySubscription(r))&&v(i,n.errorReason(E)),this.options.logger.warning("Failed to execute queued message"'
+    change(failed, 'this.tabsAudit("error",r,i,String(E?.message||"error"));' + failed)
+    change('for(let c of u)this.#T(r,c.id);',
+           'for(let c of u){this.tabsAudit("cleared",r,c,"queue-cleared");this.#T(r,c.id);}')
+    change('return!u||p==null?null:(this.#T(r,n),',
+           'return!u||p==null?null:(this.tabsAudit("removed",r,p,"user-removed"),this.#T(r,n),')
+    change('let i=r.filter(u=>u.id!==n.id),s=i.findIndex(u=>u.id===o.nextMessageId)',
+           'const prior=r.find(u=>u.id===o.messageId);'
+           'if(prior&&(prior.pausedReason!=null||prior.preparation!=null||prior.submission!=null&&prior.submission.status!=="queued"))'
+           'throw new Error("編集元の状態が変わりました。順番待ちを確認してください。");'
+           'let i=r.filter(u=>u.id!==n.id&&u.id!==o.messageId),s=i.findIndex(u=>u.id===o.nextMessageId)')
+    return source.encode()
+
+
 def panel_drafts(host):
     """Only pass our new-editor UUID to the webview. Never forward arbitrary query text."""
     source = host.decode()
@@ -380,8 +445,10 @@ def main():
     records = json.loads((base / "extensions.json").read_bytes())
     record, = (entry for entry in records if entry["identifier"]["id"] == "openai.chatgpt")
     root = base / record["relativeLocation"]
-    if root.name not in ("openai.chatgpt-26.1209.32027-win32-x64", "openai.chatgpt-26.1212.42035-win32-x64") or root.parent != base:
-        raise RuntimeError("対象は Codex 26.1212.42035 / 26.1209.32027 Windows x64 です。変更はありません")
+    if root.name not in ("openai.chatgpt-26.1209.32027-win32-x64", "openai.chatgpt-26.1212.42035-win32-x64",
+                         "openai.chatgpt-26.1215.40051-win32-x64") or root.parent != base:
+        raise RuntimeError("対象は Codex 26.1215.40051 / 26.1212.42035 / 26.1209.32027 Windows x64 です。変更はありません")
+    newest = "26.1215." in root.name
     backup = Path(os.environ["LOCALAPPDATA"]) / "CodexTabs" / root.name
     host = root / "out" / "extension.js"
     manifest = root / "package.json"
@@ -399,7 +466,7 @@ def main():
     tabs_host = independent_tabs(previous_host)
     monitored = visible_timeout(tabs_host)
     spinner = b'async createNewPanel(){'
-    api = b"gt" if "26.1212." in root.name else b"mt"
+    api = b"Ct" if newest else b"gt" if "26.1212." in root.name else b"mt"
     if monitored.count(spinner) != 1 or api+b'.commands.executeCommand("vscode.openWith",t,e.customEditorViewType' not in monitored:
         raise RuntimeError("未検証のタブ構成です")
     fast = monitored.replace(spinner,spinner+api+'.window.setStatusBarMessage("$(loading~spin) Codex を開いています…",1200);'.encode())
@@ -412,10 +479,12 @@ def main():
     for path in (host, manifest):
         known = (originals[path], patched[path])
         if path == host:
-            old_q = queue_host(title_tracking(fast), v180=False)
-            known += (panel_drafts(old_q), old_q, queue_host(title_tracking(fast)), previous_host, tabs_host, monitored, fast, title_tracking(fast), title_tracking(fast, prompts=False))
+            known += (queue_host(title_tracking(fast)), previous_host, tabs_host, monitored, fast, title_tracking(fast), title_tracking(fast, prompts=False))
+            if not newest:
+                old_q = queue_host(title_tracking(fast), v180=False)
+                known += (panel_drafts(old_q), old_q)
         else:
-            known += (update_manifest(originals[manifest], mobile=True), update_manifest(originals[manifest], drafts=True), update_manifest(originals[manifest], previous=True), update_manifest(originals[manifest], queue_version=False), update_manifest(originals[manifest], with_account=False),
+            known += (update_manifest(originals[manifest], v190=True), update_manifest(originals[manifest], audit=True), update_manifest(originals[manifest], mobile=True), update_manifest(originals[manifest], drafts=True), update_manifest(originals[manifest], previous=True), update_manifest(originals[manifest], queue_version=False), update_manifest(originals[manifest], with_account=False),
                       update_manifest(originals[manifest], settings=False))
         if path.read_bytes() not in known:
             raise RuntimeError(f"別の変更を検出しました {path}")

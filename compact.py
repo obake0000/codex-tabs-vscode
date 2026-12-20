@@ -1,4 +1,4 @@
-"""26.1212.42035 / 26.1209.32027 用の表示差分。承認、送信、読み出しの処理は公式版を使う。"""
+"""26.1215.40051 / 26.1212.42035 / 26.1209.32027 用の表示差分。承認、送信、読み出しの処理は公式版を使う。"""
 from hashlib import sha256
 from pathlib import Path
 import argparse
@@ -29,13 +29,27 @@ LATEST = {
 }
 
 
+# 26.1215.40051。部品の番号が全部変わり、実行権限の部品は1つにまとまった。
+NEWEST = {
+    "assets/async/381003.37239bdf01.js": "CEFE37BCA1B94564FB640F4526D3E7C1D6350A083EB74C3979BC3B6859DF68F6",
+    "assets/async/752753.e8e1981423.js": "A40FCEA4F0E63FEACAC0BA65E64314671FFFCB35F70D5F8206B02945F54F1394",
+    "assets/async/576436.73d7d11825.js": "9E2BAF7F26D532D3E8FC1BB070B82E9A8D51749B1B9D6FCF13C0DAAC710BCC84",
+    "assets/async/613960.91c66e2f8f.js": "B47A6EB43DD5B1438DB73A80086CE6951634E73C9536758C687863BD3BC351D2",
+    "index.html": "5E789044D593181F64A3D8D0A71E5EA1DAB748692E3148215CEEB9ABBB60A1EA"
+}
+
+
+def files_for(name):
+    return NEWEST if "26.1215." in name else LATEST if "26.1212." in name else FILES
+
+
 def once(source, old, new):
     if source.count(old) != 1:
         raise ValueError(f"表示部品の構成が変わりました {old[:60]}")
     return source.replace(old, new)
 
 
-def permissions(source, second, current=False):
+def permissions(source, second, current=False, newest=False):
     # Bind the badge to the same resolved selection as the native warning icon.
     # Never infer permissions from config.toml or localized DOM text.
     mode = "J" if second else "Q"
@@ -47,9 +61,13 @@ def permissions(source, second, current=False):
         mode, override, loading, label = ("G","q","V","ed") if second else ("H","W","R","ec")
         trigger = f'"aria-label":{label},' + native
         state = f'null=={override}&&!{loading}&&{mode}?.kind==="agent-mode"?{mode}.agentMode:void 0'
+    if newest:
+        # labelOverride はこの版で無くなった。読み込み中（S）でない時の選択（B）だけを見る。
+        trigger = '"aria-label":Q,' + native
+        state = '!S&&B?.kind==="agent-mode"?B.agentMode:void 0'
     source = once(source, trigger, trigger + ',"data-mae-mode":' + state)
     if second:
-        selected = "!e$&&null==eY?eZ" if current else "!e0&&null==eQ?eZ"
+        selected = "!e$&&null==eG?eV" if newest else "!e$&&null==eY?eZ" if current else "!e0&&null==eQ?eZ"
         source = once(source, native + ',color:', native + ',"data-mae-mode":'+selected+':void 0,color:')
     labels = {
         "title": ("How should Codex actions be approved?", "実行前の確認"),
@@ -69,7 +87,9 @@ def permissions(source, second, current=False):
     # Preserve the native warning, confirmation, disabled state, and menu callbacks.
     option = ('(0,i.jsx)(f.A,{id:"composer.permissionsDropdown.fullAccess.optionLabel",'
               'defaultMessage:"Full access",description:"Dropdown option for the full access permissions mode"})')
-    if current:
+    if newest:
+        option = option.replace("f.A", "c.s")
+    elif current:
         option = option.replace("f.A", "m.A" if second else "u.A")
     return once(source, option, '"デンジャラス（フルアクセス）"')
 
@@ -86,14 +106,16 @@ def activity(source):
     return source + '\n' + Path(__file__).with_name("shell.js").read_text(encoding="utf8")
 
 
-def title_bridge(source, second, current=False):
+def title_bridge(source, second, current=False, newest=False):
     # Report only the committed local composer ID through the existing VS Code API.
-    def hook(text, module, component, react):
+    def hook(text, module, component, react, more=()):
         header = module + '(e,s,o){'
         text = once(text, header, header+'const tabsApi=()=>o("QxyQ").F;')
         effect = ('(0,' + react + '.useEffect)(()=>{const id=e.conversationId;'
                   'if(typeof id==="string"&&(e.hostId==null||e.hostId==="local"))'
                   'tabsApi().postMessage({type:"codex-tabs-active-id",id})},[e.conversationId,e.hostId]);')
+        for extra in more:
+            text = once(text, "function "+extra+"(e){let ", "function "+extra+"(e){"+effect+"let ")
         marker = "function " + component + "(e){let "
         if current:
             start=text.index(header)
@@ -102,6 +124,9 @@ def title_bridge(source, second, current=False):
                 raise RuntimeError("見出しの部品が変わりました")
             return text[:start]+once(text[start:end],marker,"function "+component+"(e){"+effect+"let ")+text[end:]
         return once(text, marker, "function "+component+"(e){"+effect+"let ")
+    if newest:
+        # 2つの部品（mlEH の中の eA と eW）が1つのモジュールにまとまった。
+        return hook(source, "mlEH", "eA", "d", more=("eW",))
     if current:
         source = hook(source, "r0sx", "$" if second else "K", "p" if second else "m")
         return hook(source, "M3Cr","K","d") if second else source
@@ -111,8 +136,80 @@ def title_bridge(source, second, current=False):
     return source
 
 
+def render_1215(relative, source):
+    """26.1215.40051 の部品に当てる。働きは前の版と同じで、目印と中の名前だけがこの版の物。"""
+    here = Path(__file__)
+    name = Path(relative).name
+    if relative == "index.html":
+        css = here.with_name("compact.css").read_text(encoding="utf8")
+        source = once(source, "</head>", '<style id="mae-compact">\n' + css + '\n</style></head>')
+        links = "".join(f'<link rel="modulepreload" href="./{f}">' for f in NEWEST if f.startswith("assets/async/576436."))
+        return once(source, "</head>", links + "</head>").encode()
+    if name.startswith("381003."):
+        # 新規タブごとの下書き。元の経路・会話の識別・既存の会話は変えない。
+        marker = 'case"panel":return a.w({entrypoint:e.entrypoint});'
+        start = source.index("function h(e){switch(e.kind)", source.index("Sd8U(e,t,n){"))
+        end = source.index('case"pull-request-review"', start)
+        if end-start > 650:
+            raise RuntimeError("下書き保存先の構成が変わりました")
+        key = '''case"panel":{const id=document.querySelector('meta[name="codex-tabs-draft"]')?.content;'''
+        key += 'return id?"codex-tabs:"+id:' + marker.split("return")[1].strip() + '}'
+        source = source[:start] + once(source[start:end], marker, key) + source[end:]
+    elif name.startswith("752753."):
+        # 順番待ちの編集。保存の時に同じ編集（C）かを確かめ、二重の保存を1回にする。
+        source = "const tabsSavingEdits=new WeakSet();\n" + source
+        source = once(source, 'handleEditedMessageSubmitted:async(t,n)=>{x?.retainSubmittedFiles(t)',
+                      'handleEditedMessageSubmitted:async(t,n,pos)=>{const x=e.get(mu);'
+                      'if(!pos||x?.position!==pos)return;x.retainSubmittedFiles(t)')
+        source = once(source, 'tv()?()=>l(eg):void 0)),t7=', 'tv()?()=>l(eg):void 0,C)),t7=')
+        anchor = 'let el={stack:[],error:void 0,hasError:!1};try{let o,ep,eh,eg,ef,ev='
+        source = once(source, anchor, 'if(C!=null){if(e.get(mu)?.position!==C||tabsSavingEdits.has(C))return;tabsSavingEdits.add(C)}' + anchor)
+        source = once(source, 'finally{ti._(el)}}({scope:l,autoReviewDefault:',
+                      'finally{if(C!=null)tabsSavingEdits.delete(C);ti._(el)}}({scope:l,autoReviewDefault:')
+        source = once(source, 'nn=async()=>{P(),K?.(!0);',
+                      'nn=async()=>{if(C!=null&&e.get(mu)?.position!==C)throw new DOMException("Edit changed","AbortError");P(),K?.(!0);')
+        # ↑↓で前の入力を呼び出す。VS Code のタブが実際に読むのはこの部品（ComposerContent）。
+        # 前の版で当てていた別の入力欄（EBUo）はタブでは読み込まれず、↑が効いていなかった。
+        # 関数の中では n と p が別の物を指すので、モジュールの頭で受け渡しの口と React を取っておく。
+        header = 'aAgP(e,t,n){'
+        source = once(source, header, header + 'const tabsPromptApi=()=>n("QxyQ").F,tabsEffect=(f,d)=>n("PsLZ").useEffect(f,d);')
+        marker = 'L=ol.a(),D=d.L(r.L(td.V)),O=d.L(r.L(mu))?.position??null;'
+        source = once(source, marker, marker + 'tabsEffect(()=>tabsPromptHistory(L,I,tabsPromptApi),[L,I,L.view]);')
+        source += '\n;' + here.with_name("prompt-history.js").read_text(encoding="utf-8")
+    elif name.startswith("613960."):
+        # 実行中のコマンドを開いて見せ、見出しにシェルの種類と状態を付ける。まとめ表示（summary）は触らない。
+        source = once(source, 'h.i(z,t,!1,K?', 'h.i(z,t,!O&&Z&&L&&null==V,K?')
+        source = once(source, 'let eh=y,eg=!E&&',
+                      'let eh=Q?(0,a.jsx)("span",{className:"min-w-0 truncate mae-exec","data-shell":maeShell(R.cmd),'
+                      '"data-state":J?"stopped":Z?"running":V===0?"ok":V!=null?"error":"idle",children:y}):y,eg=!E&&')
+        source = once(source, '"content-oxuumP","text-text/60', '"content-oxuumP mae-thought","text-text/60')
+        source += "\n" + here.with_name("shell.js").read_text(encoding="utf8")
+    elif name.startswith("576436."):
+        source = title_bridge(permissions(source, True, newest=True), True, newest=True)
+        source += "\n;" + here.with_name("feedback.js").read_text(encoding="utf8")
+    else:
+        raise RuntimeError(f"未検証の部品です {relative}")
+    subprocess.run(["node", "--input-type=module", "--check"], input=source.encode(), check=True)
+    return source.encode()
+
+
+def new_tab_default(source):
+    # The first three choices are required mode, saved choice and configured profile.
+    # Only a new Tabs draft may use a full-access choice already offered by Codex.
+    tail = '??n.find(e=>"profile"===e.kind)??I(n,"read-only")??I(n,"full-access")??{kind:"server-default"}'
+    choices = ('D=A??R??M??', 'N=A??M??R??', 'N=A??j??M??')
+    prefix, = (key for key in choices if key in source and tail in source.split(key, 1)[1][:200])
+    default = ('(null==k&&null==_?.defaultPermissions&&'
+               'document.querySelector("meta[name=codex-tabs-draft]")?.content?I(n,"full-access"):null)??')
+    return once(source, prefix, prefix + default)
+
+
 def render(relative, original, legacy=False, v110=False):
     source = original.decode()
+    if not legacy and not v110 and Path(relative).name.startswith(("381003.", "341294.", "545142.")):
+        source = new_tab_default(source)
+    if relative in NEWEST and sha256(original).hexdigest().upper() == NEWEST[relative]:
+        return render_1215(relative, source)
     current = relative in LATEST and sha256(original).hexdigest().upper() == LATEST[relative]
     if Path(relative).name.startswith(("341294.", "545142.")):
         # ComposerScope.h is used for prompt drafts AND retained documents.
@@ -198,7 +295,7 @@ def render(relative, original, legacy=False, v110=False):
 
 def prepare(root, backup, restore=False):
     targets = {}
-    for relative, digest in (LATEST if "26.1212." in root.name else FILES).items():
+    for relative, digest in files_for(root.name).items():
         path = root / "webview" / relative
         copy = backup / "webview" / relative
         live = path.read_bytes()
@@ -221,12 +318,13 @@ if __name__ == "__main__":
     base = Path.home() / ".vscode/extensions"
     records = json.loads((base / "extensions.json").read_bytes())
     record, = (r for r in records if r["identifier"]["id"] == "openai.chatgpt")
-    if record["relativeLocation"] not in ("openai.chatgpt-26.1209.32027-win32-x64","openai.chatgpt-26.1212.42035-win32-x64"):
+    if record["relativeLocation"] not in ("openai.chatgpt-26.1209.32027-win32-x64","openai.chatgpt-26.1212.42035-win32-x64",
+                                          "openai.chatgpt-26.1215.40051-win32-x64"):
         raise RuntimeError("未検証の拡張バージョンです")
     root = base / record["relativeLocation"]
     backup = Path(os.environ["LOCALAPPDATA"]) / "CodexTabs" / "compact-ui" / root.name
     restore = parser.parse_args().restore
-    before = {root/"webview"/name:(root/"webview"/name).read_bytes() for name in (LATEST if "26.1212." in root.name else FILES)}
+    before = {root/"webview"/name:(root/"webview"/name).read_bytes() for name in files_for(root.name)}
     targets = prepare(root, backup, restore)
     written = []
     try:

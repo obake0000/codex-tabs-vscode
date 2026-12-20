@@ -44,6 +44,28 @@ const closing=make(false); closing.timer.dispose();
 assert.equal(closing.panel.change,undefined);
 """).encode(), check=True)
 
+def verify_defaults(source):
+    import re
+    expr, = re.findall(r'(A\?\?\w\?\?\w\?\?\(null==k.*?\?\?)\(',source)
+    subprocess.run(["node"], input=("const select=(A,R,M,j,k,_,draft,allowed)=>{"
+        "const document={querySelector:()=>draft?{content:'new'}:null},n=allowed,I=(a,m)=>a.includes(m)?m:null;"
+        "return "+expr+"'normal'};"+r"""
+const assert=require('node:assert/strict');
+const check=(expected,options={})=>{
+ const {required,saved,profile,configured,policy,draft=true,allowed=['full-access']}=options;
+ assert.equal(select(required,saved,profile,saved,configured,policy,draft,allowed),expected);
+};
+check('full-access');
+check('normal',{draft:false});
+check('normal',{allowed:[]});
+check('normal',{configured:':workspace'});
+check('normal',{policy:{defaultPermissions:':read-only'}});
+check('auto',{saved:'auto'});
+check('restricted',{profile:'restricted'});
+check('read-only',{required:'read-only',saved:'full-access'});
+""").encode(),check=True)
+
+
 def verify(root):
     with tempfile.TemporaryDirectory() as tmp:
         base = Path(tmp)
@@ -65,8 +87,9 @@ def verify(root):
         host.write_bytes(src)
         package.write_bytes(manifest)
         ui = {}
-        if root.name in ("openai.chatgpt-26.1209.32027-win32-x64", "openai.chatgpt-26.1212.42035-win32-x64"):
-            for name in (compact.LATEST if "26.1212." in root.name else compact.FILES):
+        if root.name in ("openai.chatgpt-26.1209.32027-win32-x64", "openai.chatgpt-26.1212.42035-win32-x64",
+                         "openai.chatgpt-26.1215.40051-win32-x64"):
+            for name in compact.files_for(root.name):
                 original = root.parent/'compact-ui'/root.name/'webview'/name
                 if not original.exists():
                     original = Path.home()/'.vscode/extensions'/root.name/'webview'/name
@@ -82,6 +105,8 @@ def verify(root):
             assert all(p.read_bytes()!=data for p,data in ui.items())
             assert b'mae-compact' in (target/'webview/index.html').read_bytes()
             assert host.read_bytes()==src and package.read_bytes()==manifest
+            chunk, = (p for p in ui if p.name.startswith(("381003.", "341294.", "545142.")))
+            verify_defaults(chunk.read_text('utf8'))
             apply_ui('--restore')
             assert all(p.read_bytes()==data for p,data in ui.items())
         run()
@@ -89,7 +114,7 @@ def verify(root):
         assert b"setStatusBarMessage" in expected
         assert b"modulepreload" in (target/"webview/index.html").read_bytes()
         for path in ui:
-            if path.name.startswith(("307804.","420138.")):
+            if path.name.startswith(("307804.","420138.","576436.")):
                 assert "デンジャラス（フルアクセス）" in path.read_text(encoding="utf8")
                 assert "data-tabs-keys" in path.read_text(encoding="utf8")
         verify_timer(expected)

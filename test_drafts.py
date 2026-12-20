@@ -8,9 +8,8 @@ import install
 
 
 def test(root):
-    latest = '26.1212.' in root.name
-    files = compact.LATEST if latest else compact.FILES
-    name, = (n for n in files if Path(n).name.startswith(('341294.', '545142.')))
+    files = compact.files_for(root.name)
+    name, = (n for n in files if Path(n).name.startswith(('381003.', '341294.', '545142.')))
     raw = (root/'webview'/name).read_bytes()
     source = raw.decode()
     patched = compact.render(name, raw).decode()
@@ -26,13 +25,13 @@ def test(root):
     harness = """
     const assert=require("node:assert/strict");
     const crypto=require("node:crypto");
-    const i={w:()=> 'panel-new-conversation', w9:()=> 'panel-new-conversation'};
+    const i={w:()=> 'panel-new-conversation', w9:()=> 'panel-new-conversation'}, a=i;
     let id;
     const document={querySelector:()=>id?{content:id}:null};
     const panel={kind:'new',entrypoint:'panel'}, local={kind:'local',clientThreadId:'existing'};
     const before=(()=>{BEFORE;return h})(), after=(()=>{AFTER;return h})();
     const api={editorPanels:new Map(),META};
-    const fc=s=>s, Ku=fc;
+    const fc=s=>s, Ku=fc, gc=fc;
     function tab(query,path='/extension/panel/new'){
       const t={uri:{path,query}},p={initialRoute:path,KEY};
       api.editorPanels.set(t,p);
