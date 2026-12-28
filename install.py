@@ -7,7 +7,7 @@ import subprocess
 from pathlib import Path
 
 
-def update_manifest(original, with_account=True, settings=True, queue_version=True, previous=False, drafts=False, mobile=False, audit=False, v190=False):
+def update_manifest(original, with_account=True, settings=True, queue_version=True, previous=False, drafts=False, mobile=False, audit=False, v190=False, v1100=False):
     package = json.loads(original)
     contributions = package["contributes"]
     commands = {item["command"]: item for item in contributions["commands"]}
@@ -25,7 +25,7 @@ def update_manifest(original, with_account=True, settings=True, queue_version=Tr
     })
     contributions["views"][container] = [{"id": view, "name": "チャット一覧"}]
     if settings and with_account:
-        ver_label = " v1.5.0" if previous else (" v1.6.0" if drafts else (" v1.7.0" if mobile else (" v1.8.0" if audit else " v1.9.0" if v190 else " v1.10.0")))
+        ver_label = " v1.5.0" if previous else (" v1.6.0" if drafts else (" v1.7.0" if mobile else (" v1.8.0" if audit else " v1.9.0" if v190 else " v1.10.0" if v1100 else " v1.10.1")))
         contributions["views"][container] = [
             {"id":"chatgpt.accountSettings","name":"Codex のアカウント設定" + (ver_label if queue_version else ""),
              "type":"webview","initialSize":2,"visibility":"visible"},
@@ -484,7 +484,7 @@ def main():
                 old_q = queue_host(title_tracking(fast), v180=False)
                 known += (panel_drafts(old_q), old_q)
         else:
-            known += (update_manifest(originals[manifest], v190=True), update_manifest(originals[manifest], audit=True), update_manifest(originals[manifest], mobile=True), update_manifest(originals[manifest], drafts=True), update_manifest(originals[manifest], previous=True), update_manifest(originals[manifest], queue_version=False), update_manifest(originals[manifest], with_account=False),
+            known += (update_manifest(originals[manifest], v1100=True), update_manifest(originals[manifest], v190=True), update_manifest(originals[manifest], audit=True), update_manifest(originals[manifest], mobile=True), update_manifest(originals[manifest], drafts=True), update_manifest(originals[manifest], previous=True), update_manifest(originals[manifest], queue_version=False), update_manifest(originals[manifest], with_account=False),
                       update_manifest(originals[manifest], settings=False))
         if path.read_bytes() not in known:
             raise RuntimeError(f"別の変更を検出しました {path}")
@@ -500,7 +500,7 @@ def main():
     import compact
     if module.exists() and module.read_bytes() != patched[module]:
         digest = hashlib.sha256(module.read_bytes().replace(b"\r\n",b"\n")).hexdigest()
-        if digest not in ("7dc4bcec6d4ff7e292f50b9b1079f71890dbdd2bbc9d7d38600b4a5172a97e59", "02bce873af36ca59892dd104effd68d3625c17b7d8bc8c71ca5c620143d0b493", "2e604b6a76c25eb38e1b7ea49003999877e479c8d7e5a3be1cb37d6c75111214",
+        if digest not in ("40ff570f1311897ddd4e8cab87a1bd4899f44f972f0d880f8d5eb42809c09576", "7dc4bcec6d4ff7e292f50b9b1079f71890dbdd2bbc9d7d38600b4a5172a97e59", "02bce873af36ca59892dd104effd68d3625c17b7d8bc8c71ca5c620143d0b493", "2e604b6a76c25eb38e1b7ea49003999877e479c8d7e5a3be1cb37d6c75111214",
                           "853162437df38f5c7fd971072f19d5c5c1c1d7c0a2455eb9da27752c7b9ef5c6",
                           "74ef25a57fe27a3818a2bd75504531c387db463c492f63763e590da814e49613",
                           "af11c5963cadd0e5d29835af5cb22c3164735c842eb8265079dbfa57b31c7cc1",

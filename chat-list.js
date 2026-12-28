@@ -383,7 +383,7 @@ module.exports.registerAccount = function registerAccount(vscode, subscriptions,
         const state=await read();
         return !closed && !waiting && state?.account?.type==="chatgpt" &&
             expectedPhoneAccount===lastIdentity && identity(state)===expectedPhoneAccount;
-    });
+    }, undefined, ()=>expectedPhoneAccount, ()=>vscode.workspace?.name);
     async function menu(action) {
         if (choosing || closed) return;
         const prior=lastIdentity;
@@ -512,14 +512,19 @@ module.exports.registerAccount = function registerAccount(vscode, subscriptions,
 
 // Use the server that owns the editor's live threads. No second process, public
 // listener, thread duplication, or edits to persistent remote-control preferences.
-function phoneControls(ui, call, check, pause = ms=>new Promise(done=>setTimeout(done,ms))) {
-    let owned=null, running=false;
+function phoneControls(ui, call, check, pause = ms=>new Promise(done=>setTimeout(done,ms)),
+                       account=()=>"local", folder=()=>"") {
+    let owned=null, ownerAccount, ownerEnvironment, running=false;
+    const retry="この窓につなぎ直す", verify="登録を確認";
+    function forget() {owned=null; ownerAccount=undefined; ownerEnvironment=undefined;}
     const notice=text=>ui.showInformationMessage(text,{modal:true});
     const warn=text=>ui.showWarningMessage(text,{modal:true});
     async function status() {
         const s=await call("remoteControl/status/read",{});
         if(!s || !s.installationId || !["disabled","connecting","connected","errored"].includes(s.status)) throw Error();
-        if(owned!==s.installationId || s.status==="disabled") owned=null;
+        if(owned!==s.installationId || s.status==="disabled" || ownerAccount!==account() ||
+           (ownerEnvironment && s.environmentId && s.environmentId!==ownerEnvironment)) forget();
+        if(owned && s.status==="connected" && s.environmentId) ownerEnvironment=s.environmentId;
         return s;
     }
     async function confirm(text,detail,label) {
@@ -532,66 +537,118 @@ function phoneControls(ui, call, check, pause = ms=>new Promise(done=>setTimeout
         const choices=[];
         if(s.status==="disabled")choices.push(start);
         if(owned && s.status==="connected")choices.push(pair);
+        if(owned && s.status!=="connecting")choices.push(retry);
         if(owned)choices.push(stop);
-        const detail=s.status==="disabled"?
-            "このウィンドウのCodexをスマホから操作できるようにします。接続したスマホから、このPCのファイルやツールを使えるようになります。本人の端末だけで使ってください。":
-            s.status==="connected"?
-            "スマホのChatGPTで「Codex」または「Remote」を開き、この接続先と同じ会話を選びます。まだ送信は確認していません。"+
-            (owned?" 新しい端末の登録が必要な場合だけ、接続コードを表示します。":" すでにある接続の設定は変更しません。"):
-            "通信とChatGPTへのログインを確認して、もう一度「スマホ接続」を開いてください。";
-        return ui.showInformationMessage("スマホ接続（試験版）　"+name+"　"+label,{modal:true,detail},...choices);
+        const project=String(folder()||"").replace(/[\u0000-\u001f\u007f\u202a-\u202e\u2066-\u2069]/g,"").slice(0,60);
+        let detail="会話を開いた窓ごとに接続します。別の窓やパソコン版の一覧から開くと、保存済みの文だけが見えて入力できないことがあります。\n\n";
+        if(s.status==="disabled"){
+            detail+="この窓の接続は停止中です。開始すると、本人のスマホからこのパソコンのファイルや道具を使えます。";
+        }else if(s.status==="connected"){
+            if(owned && s.environmentId)choices.unshift("登録端末を確認");
+            detail+=owned?"スマホでの送信は未確認です。初めて使う場合は「接続コードを表示」で本人のスマホを登録してください。":
+                "この窓で開始した接続とは確認できないため、設定を変更しません。";
+            detail+="\nスマホでも同じアカウントと作業場所を選び、ChatGPT の「Codex」からこの接続先を開いてください。古い履歴からではなく、接続先の一覧から会話を選び直してください。";
+        }else if(s.status==="connecting"){
+            detail+="接続中です。少し待ってから「スマホ接続」を開き直してください。";
+        }else detail+=owned?"接続が切れました。「この窓につなぎ直す」を選べます。":"通信とログインを確認してください。この窓で開始していない接続は変更しません。";
+        return ui.showInformationMessage("スマホ接続　"+name+(project?"（"+project+"）":"")+"　"+label,{modal:true,detail},...choices);
+    }
+    async function startHere(id) {
+        if(!await check())throw Error();
+        const now=await status();
+        if(now.installationId!==id || now.status!=="disabled" || !await check())throw Error();
+        const result=await call("remoteControl/enable",{ephemeral:true});
+        if(result?.installationId!==id || !await check())throw Error();
+        owned=id;ownerAccount=account();ownerEnvironment=result.environmentId||undefined;
+        let s=await status();
+        for(let i=0;i<7 && s.status==="connecting";i++){
+            await pause(650);
+            if(!await check())throw Error();
+            s=await status();
+        }
+        if(!owned || !await check())throw Error();
+        return s;
     }
     return async function phone() {
         if(running)return;
         running=true;
         try {
             if(!await check())return await warn("ChatGPTのアカウントを確認してください。");
-            let s=await status(), action=await show(s);
-            if(!action)return;
-            if(action==="この窓で開始" && s.status==="disabled"){
-                if(!await confirm("このPCをスマホから操作できるようにしますか？",
-                    "信頼する本人の端末だけを接続してください。このウィンドウを閉じるまで、または「この窓で停止」を押すまで有効です。","開始する"))return;
-                if(!await check())throw Error();
-                const now=await status();
-                if(now.installationId!==s.installationId || now.status!=="disabled")throw Error();
-                owned=s.installationId;
-                const result=await call("remoteControl/enable",{ephemeral:true});
-                if(result.installationId!==owned)throw Error();
-                s=await status();
-                for(let i=0;i<7 && s.status==="connecting";i++){
-                    await pause(650);
+            let s=await status();
+            while(true){
+                const action=await show(s);
+                if(!action)return;
+                if(action==="登録端末を確認" && owned && s.status==="connected" && s.environmentId){
+                    if(!await check())throw Error();
+                    const now=await status();
+                    if(!owned || now.status!=="connected" || now.environmentId!==s.environmentId)throw Error();
+                    let list;
+                    try {list=await call("remoteControl/client/list",{environmentId:s.environmentId,limit:1});}
+                    catch { /* 一覧を読めない時は未登録と決めつけない */ }
                     if(!await check())throw Error();
                     s=await status();
+                    if(!owned || s.status!=="connected" || s.environmentId!==now.environmentId)throw Error();
+                    await notice(!Array.isArray(list?.data)?"端末の登録状況を確認できませんでした。":
+                        list.data.length?"登録端末があります。スマホでの送信は未確認です。":
+                        list.nextCursor?"端末の登録状況は未確認です。":"登録端末はありません。「接続コードを表示」から登録してください。");
+                    if(!await check())throw Error();
+                    s=await status();
+                    continue;
                 }
-                if(s.status==="disabled" || !owned)throw Error();
-                action=await show(s);
-            }
-            if(!action || !owned || owned!==s.installationId)return;
-            if(action==="この窓で停止"){
-                if(!await confirm("この窓のスマホ接続を止めますか？",
-                    "この接続を使っている端末が切断されます。端末の登録は別に管理されます。","停止する"))return;
+                if(action==="この窓で開始" && s.status==="disabled"){
+                    if(!await confirm("このPCをスマホから操作できるようにしますか？",
+                        "信頼する本人の端末だけを接続してください。このウィンドウを閉じるまで、または「この窓で停止」を押すまで有効です。","開始する"))return;
+                    s=await startHere(s.installationId);
+                    continue;
+                }else if(action===retry && owned && (s.status==="errored" || s.status==="connected")){
+                    if(!await confirm("この窓のスマホ接続をやり直しますか？",
+                        "接続中の端末はいったん切れます。会話や端末登録は削除しません。同じアカウントでこの窓だけ再開します。","つなぎ直す"))return;
+                    if(!await check())throw Error();
+                    const cur=await status();
+                    if(!owned || cur.status!==s.status || cur.environmentId!==s.environmentId || !await check())throw Error();
+                    await call("remoteControl/disable",{ephemeral:true});
+                    const after=await status();
+                    if(after.status!=="disabled" || after.installationId!==s.installationId)throw Error();
+                    s=await startHere(s.installationId);
+                    continue;
+                }
+                if(!action || !owned || owned!==s.installationId)return;
+                if(action==="この窓で停止"){
+                    if(!await confirm("この窓のスマホ接続を止めますか？",
+                        "この接続を使っている端末が切断されます。端末の登録は別に管理されます。","停止する"))return;
+                    if(!await check())throw Error();
+                    const now=await status();
+                    if(!owned || now.installationId!==owned)throw Error();
+                    await call("remoteControl/disable",{ephemeral:true});
+                    const after=await status();
+                    if(after.status!=="disabled")return await warn("停止を確認できません。スマホ接続を開き直して状態を確認してください。");
+                    return await notice("この窓のスマホ接続を停止しました。");
+                }
+                if(action!=="接続コードを表示" || s.status!=="connected")return;
+                if(!await confirm("本人のスマホを登録しますか？",
+                    "画面共有や録画を止めてください。次の画面のコードは本人のChatGPTアプリだけに入力し、他人には渡さないでください。端末の登録はこの窓を閉じた後も残ることがあります。","本人の端末用に発行"))return;
                 if(!await check())throw Error();
-                const now=await status();
-                if(!owned || now.installationId!==owned)throw Error();
-                await call("remoteControl/disable",{ephemeral:true});
+                const current=await status();
+                if(!owned || current.installationId!==owned || current.status!=="connected" ||
+                    !current.environmentId || current.environmentId!==s.environmentId)throw Error();
+                const pair=await call("remoteControl/pairing/start",{manualCode:true});
+                if(!pair || pair.environmentId!==current.environmentId || !await check() ||
+                    typeof pair.manualPairingCode!=="string" || !/^[A-Za-z0-9 -]{4,64}$/.test(pair.manualPairingCode))throw Error();
+                // Only the native modal receives the one-time manual code. Never send it
+                // to the account webview, clipboard, output channels or extension storage.
+                const answer=await ui.showInformationMessage("本人のスマホで入力する一時コード",
+                    {modal:true,detail:pair.manualPairingCode+"\n\nスマホのChatGPTで接続先の追加から手入力を選んでください。入力後に「登録を確認」を押してください。"},verify);
+                if(answer!==verify)return;
+                if(!await check())throw Error();
                 const after=await status();
-                if(after.status!=="disabled")return await warn("停止を確認できません。スマホ接続を開き直して状態を確認してください。");
-                return await notice("この窓のスマホ接続を停止しました。");
+                if(!owned || after.status!=="connected" || after.environmentId!==current.environmentId)throw Error();
+                const result=await call("remoteControl/pairing/status",{manualPairingCode:pair.manualPairingCode});
+                if(!await check())throw Error();
+                const final=await status();
+                if(!owned || final.status!=="connected" || final.environmentId!==current.environmentId)throw Error();
+                if(result?.claimed!==true)return await warn("登録完了を確認できません。スマホのアカウントと接続先を確認してください。");
+                return await notice("登録を確認しました。スマホの「Codex」でこの接続先を選び、元の会話で入力をお試しください。");
             }
-            if(action!=="接続コードを表示" || s.status!=="connected")return;
-            if(!await confirm("本人のスマホを登録しますか？",
-                "画面共有や録画を止めてください。次の画面のコードは本人のChatGPTアプリだけに入力し、他人には渡さないでください。端末の登録はこの窓を閉じた後も残ることがあります。","本人の端末用に発行"))return;
-            if(!await check())throw Error();
-            const current=await status();
-            if(!owned || current.installationId!==owned || current.status!=="connected" ||
-                !current.environmentId || current.environmentId!==s.environmentId)throw Error();
-            const pair=await call("remoteControl/pairing/start",{manualCode:true});
-            if(!pair || pair.environmentId!==current.environmentId || !await check() ||
-                typeof pair.manualPairingCode!=="string" || !/^[A-Za-z0-9 -]{4,64}$/.test(pair.manualPairingCode))throw Error();
-            // Only the native modal receives the one-time manual code. Never send it
-            // to the account webview, clipboard, output channels or extension storage.
-            await ui.showInformationMessage("本人のスマホで入力する一時コード",
-                {modal:true,detail:pair.manualPairingCode+"\n\nスマホのChatGPTで接続先の追加から手入力を選んでください。入力後にこの画面を閉じてください。"});
         } catch {
             await warn("スマホ接続を確認できません。ChatGPTのログインと対応バージョンを確認し、「スマホ接続」を開き直してください。自動での再送はしません。");
         } finally {running=false;}
